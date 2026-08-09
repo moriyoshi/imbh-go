@@ -23,7 +23,7 @@ for _, e := range logs {
 
 > **Status: early but working.** The full path — open → ingest → SQL, typed queries, **and the LGTM
 > query languages (PromQL / LogQL / TraceQL)**, all zero-copy → errors → cancellation → backpressure —
-> is implemented and tested (46 tests under `-race`, including on-disk durability, concurrency-under-load,
+> is implemented and tested (70 tests under `-race`, including on-disk durability, concurrency-under-load,
 > and the admin / lifecycle / cursor-paging surface), and the memory-ownership protocol is leak-verified
 > two independent ways (an in-process counter and a Valgrind gate). **Dependencies are now external** —
 > imbh from crates.io and sable git-pinned — so it builds without local checkouts, and CI
@@ -79,8 +79,8 @@ prebuilt `libimbhgo.a` for your platform from the matching GitHub release, verif
 prints the `CGO_LDFLAGS` to link against it:
 
 ```sh
-go get github.com/moriyoshi/imbh-go@v0.6.0
-eval "$(go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.6.0 -print-env)"
+go get github.com/moriyoshi/imbh-go@v0.7.0
+eval "$(go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.7.0 -print-env)"
 go build -tags sable_extern_lib ./...
 ```
 
@@ -91,11 +91,11 @@ go build -tags sable_extern_lib ./...
   git-bash / MSYS2. From a native Windows shell, ask for its dialect explicitly:
 
   ```bat
-  for /f "delims=" %i in ('go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.6.0 -print-env -shell cmd') do @%i
+  for /f "delims=" %i in ('go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.7.0 -print-env -shell cmd') do @%i
   ```
 
   ```powershell
-  go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.6.0 -print-env -shell powershell | Invoke-Expression
+  go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.7.0 -print-env -shell powershell | Invoke-Expression
   ```
 - The fetch tool caches the archive under your user cache dir (override with `-dest`) and re-detects
   glibc vs musl on Linux automatically (override with `-libc`).
@@ -129,10 +129,24 @@ make release VERSION=v0.1.2   # rewrite the version everywhere, then build + vet
 
 That rewrites `internal/release.Version` — which the release workflow requires the tag to match —
 along with the version references in this README and in `cmd/imbhgo-fetch`, then runs the local gate.
-It stops there and prints the remaining steps: commit, merge to `main`, then `git push origin
-v0.1.2`. Pushing the tag is what triggers `.github/workflows/release.yml`, which cross-builds every
-prebuilt cell, attaches the archives plus `SHA256SUMS` to the release, and smoke-tests the result as
-a consumer would.
+It stops there and prints the remaining steps: commit, merge to `main`, then, from an up-to-date
+`main`:
+
+```sh
+make tag                 # creates the signed tag named by internal/release.Version
+git push origin v0.1.2   # this publishes
+```
+
+Pushing the tag is what triggers `.github/workflows/release.yml`, which cross-builds every prebuilt
+cell, attaches the archives plus `SHA256SUMS` to the release, and smoke-tests the result as a
+consumer would.
+
+**A pushed tag is permanent.** `proxy.golang.org` caches the tag → commit mapping immutably as soon
+as anyone resolves it, whether or not the release workflow succeeded, so a bad tag cannot be moved —
+only abandoned for the next number. Two guards keep the tag from ever disagreeing with the tree:
+`make check-version` (run by CI on every push and PR) rejects a half-applied bump or a version that
+has gone backwards past a published tag, and `make tag` takes the tag name *from* the constant rather
+than from an argument, so there is nothing to mistype.
 
 ## Quick start
 
@@ -395,6 +409,7 @@ works but through `db.Query(ctx, sql)` rather than a dedicated method.
 | `traces().search` (`TraceSummary`) | ✅ `SearchTraces → []TraceSummary` | full attr-predicate set on `TraceQuery` |
 | `metrics().instant` (`Vector`) | ✅ `QueryMetricInstant → []InstantSample` | last sample per series |
 | `metrics().catalog` / `series` / `exemplars` | ✅ `MetricCatalog` / `MetricSeries` / `MetricExemplars` | |
+| `metrics().dimensions` (imbh 0.7.0) | ✅ `MetricDimensions → []MetricDimension` | label axes + their distinct values; kind-agnostic, so it answers for a histogram, which PromQL cannot select bare; reports the promoted `service` axis that `MetricSeries` leaves out |
 | `attrs()` discovery (`names`, `values`) | ✅ `AttrNames` / `AttrValues` | |
 
 ### LGTM query languages

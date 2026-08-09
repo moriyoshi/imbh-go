@@ -8,7 +8,7 @@ RUST_DIR := rust
 RUST_LIB := $(RUST_DIR)/target/release/libimbhgo.a
 TAGS     := sable_extern_lib
 
-.PHONY: all rust test test-v leak-valgrind example release release-local clean
+.PHONY: all rust test test-v leak-valgrind example check-version release tag release-local clean
 
 all: rust
 
@@ -34,12 +34,19 @@ leak-valgrind: $(RUST_LIB)
 example: $(RUST_LIB)
 	go run -tags $(TAGS) ./examples/quickstart
 
+# Assert the tree's declared version is internally consistent and not behind a published tag. Run by
+# CI on every push and PR, so a half-applied bump cannot reach main — the tag/Version disagreement
+# release.yml catches only *after* the irreversible tag push. Needs no Rust and no archive.
+check-version:
+	bash scripts/check-version.sh
+
 # Cut a release: rewrite the version across the tree, then run the full local gate against it.
 # Stops short of committing and tagging — pushing the tag is what triggers publication, so it stays
 # a deliberate manual step. Prints the remaining commands on success.
 release: $(RUST_LIB)
 	@[ -n "$(VERSION)" ] || { echo "usage: make release VERSION=vMAJOR.MINOR.PATCH" >&2; exit 2; }
 	bash scripts/bump-version.sh "$(VERSION)"
+	bash scripts/check-version.sh
 	go build -tags $(TAGS) ./...
 	go vet -tags $(TAGS) ./...
 	go test -tags $(TAGS) -race ./...
@@ -49,7 +56,14 @@ release: $(RUST_LIB)
 	@echo "  git commit -S -am 'release: bump the module release to $(VERSION)'"
 	@echo "  git push -u origin release/$(VERSION) && gh pr create --base main"
 	@echo "  # after the PR merges, from an up-to-date main:"
-	@echo "  git tag $(VERSION) && git push origin $(VERSION)   # this publishes"
+	@echo "  make tag                                  # tags the version the tree declares"
+	@echo "  git push origin $(VERSION)                # this publishes"
+
+# Create the release tag named by internal/release.Version, from a clean, up-to-date main. Takes no
+# VERSION: a human who cannot type the version cannot mistype it, which is how v0.5.0 was lost.
+# Stops before pushing.
+tag:
+	bash scripts/tag-release.sh
 
 # Package a prebuilt archive for the host cell (strip + zstd + checksum) into .agents-workspace/tmp/release.
 # CI builds the full per-platform matrix; this is for testing the packaging locally. Override the cell

@@ -31,7 +31,7 @@ CGO_LDFLAGS links ONE combined static archive:
 
 rust crate `imbhgo` (crate-type = ["staticlib"])   → rust/target/release/libimbhgo.a
    ├── depends on  sable  (rlib, git-pinned)   → runtime + registry + all sable_* C symbols
-   ├── depends on  imbh   (crates.io 0.6.0; features: cdata, proto, search, serde)
+   ├── depends on  imbh   (crates.io 0.7.0; features: cdata, proto, search, serde)
    └── imbhgo lib.rs: register_stream(OP_SQL, …) + FFI batch export + free shims
 ```
 
@@ -39,7 +39,7 @@ rust crate `imbhgo` (crate-type = ["staticlib"])   → rust/target/release/libim
 
 **Toolchain pin.** `go.mod` pins `toolchain go1.26.4` to match sable. The fused runtime reaches Go's internal ABI via `//go:linkname`, and sable certifies its support matrix per `(Go version × arch)`; the binding inherits that matrix. The Go build and tests link `libimbhgo.a`, so it must be built first after any Rust change (`make rust`; `make test` does both).
 
-**Dependency sourcing.** Both upstreams are external deps, not path deps, so this binding is buildable without local checkouts. **imbh** comes from crates.io: `imbh`, `imbh-core`, and `imbh-lgtm` are pinned in lockstep at `0.6.0` (the shared version matters — `imbh-core` must resolve to the same instance as imbh's own transitive `imbh-core`, else `imbh::Attributes != imbh_core::Attributes` in the glue). **sable** is not published; it is a git dep pinned to a **`main`** commit — Rust `sable = { git = "https://github.com/moriyoshi/sable", rev = "0c6fe56" }` (cargo finds the crate in the repo's `rust/` subdir; sable has no tags, so a `main` SHA is the most durable pin available), and Go a **direct** `require github.com/moriyoshi/sable <pseudo-version>` with **no** `replace` (a `replace` applies only to the main module and is ignored for downstream consumers, so the direct require is what makes imbh-go importable). Local checkouts at `../imbh` / `../sable` remain the co-development path; re-pin the deps when upstream changes land there.
+**Dependency sourcing.** Both upstreams are external deps, not path deps, so this binding is buildable without local checkouts. **imbh** comes from crates.io: `imbh`, `imbh-core`, and `imbh-lgtm` are pinned in lockstep at `0.7.0` (the shared version matters — `imbh-core` must resolve to the same instance as imbh's own transitive `imbh-core`, else `imbh::Attributes != imbh_core::Attributes` in the glue). **sable** is not published; it is a git dep pinned to a **`main`** commit — Rust `sable = { git = "https://github.com/moriyoshi/sable", rev = "0c6fe56" }` (cargo finds the crate in the repo's `rust/` subdir; sable has no tags, so a `main` SHA is the most durable pin available), and Go a **direct** `require github.com/moriyoshi/sable <pseudo-version>` with **no** `replace` (a `replace` applies only to the main module and is ignored for downstream consumers, so the direct require is what makes imbh-go importable). Local checkouts at `../imbh` / `../sable` remain the co-development path; re-pin the deps when upstream changes land there.
 
 ## 4. The data path
 
@@ -104,6 +104,7 @@ Op ids are `uint32` constants shared between the Go package and the `imbhgo` cra
 | `OP_STATS` (23) .. `OP_EXPORT` (30) | byte `Call` | `[db id][JSON args]` | admin ops (`Stats`/`Maintain`/`Compact`/`Snapshot`/`Segments`/`SegmentFiles`/`DurableThrough`/`Export`): JSON `*Wire` reply, or raw Arrow-IPC bytes for export | **implemented** |
 | `OP_LOG_PAGE_META` (32) | byte `Call` | `[8-byte query id]` | the page's `{next cursor, QueryStats}` (known only post-drain); mirrors `OP_QUERY_ERROR` | **implemented** |
 | `OP_LOG_COUNT` (33) | byte `Call` | `[8-byte db id][JSON log-query]` | 8-byte LE `count(*)` over the filter; uses `sable.CallCtx` (cancellable) | **implemented** |
+| `OP_METRIC_DIMENSIONS` (34) | stream | `[db id][query id][JSON {metric}]` | a metric's label axes as Arrow `label`\|`value` pairs, sorted, regrouped Go-side into `[]MetricDimension` (imbh 0.7.0) | **implemented** |
 
 The `OP_SQL` request carries an extra Go-generated **query id** after the db id — `[8-byte db id][8-byte query id][UTF-8 SQL]` — because the S-3 stream wire has no error channel (a 0 handle only means "no batch"). On a terminal query error the Rust handler stores the message keyed by that id; Go fetches it via `OP_QUERY_ERROR` when the stream ends and returns it from `Rows.Err()`. Context cancellation uses sable's `NextCtx` (a per-pull `sable_call_cancel`), so a parked `Next` is interrupted race-free and `Rows.Err()` reports `context.Canceled`.
 
@@ -171,7 +172,7 @@ Both upstreams are complete and verified: IMBH (`cdata`, `collect_with_schema`, 
 | `results.go` | Go-side Arrow→struct decoders: `QueryLogsTyped → []LogEntry`, `QueryMetricsTyped → Matrix`, `QuerySpanMetricsTyped → []SpanMetricPoint`, plus encoding-tolerant `stringAt`/`int64At`/`float64At`/`bytesAt` readers (Dictionary/Timestamp/FixedSizeBinary; strings copied out). |
 | `lgtm.go` | Go package: LGTM query languages `DB.QueryPromQL`/`QueryLogQL`/`QueryTraceQL` (raw Arrow) + `…Series`/`…Matches` decoders (`[]Series` / `[]TraceMatch`); plus `DB.GetTrace`/`GetTraceSpans` (one trace's spans as Arrow → `[]Span`), which composes with TraceQL matches. |
 | `logpage.go` | Go package: `DB.QueryLogPage → *LogPage{Entries, Next, Stats}` (zero-copy rows + the `OP_LOG_PAGE_META` scalar side-channel); opaque `Cursor`, `QueryStats`. |
-| `discovery.go` | Go package: `AttrNames`/`AttrValues`, `MetricCatalog`/`MetricSeries`/`MetricExemplars`, `LogVolume`/`LogVolumeBy` (flat `Vec<T>` → one Arrow batch → typed decode). |
+| `discovery.go` | Go package: `AttrNames`/`AttrValues`, `MetricCatalog`/`MetricSeries`/`MetricDimensions`/`MetricExemplars`, `LogVolume`/`LogVolumeBy` (flat `Vec<T>` → one Arrow batch → typed decode). |
 | `traces_search.go` | Go package: `DB.SearchTraces(TraceQuery) → []TraceSummary`, plus `metrics().instant` / raw metric points helpers. |
 | `admin.go` | Go package: `OpenReadOnly`, `OpenWith(DbOptions)` (the `imbhgo_open_read_only`/`imbhgo_open_opts` FFI). |
 | `ops.go` | Go package: the admin ops passthrough (`Stats`/`Maintain`/`Compact`/`Snapshot`/`Segments`/`SegmentFiles`/`DurableThrough`/`Export`+`ExportRecords`) over byte `Call` ops 23–30. |

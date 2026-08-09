@@ -118,6 +118,15 @@ const OP_LOG_PAGE_META: u32 = 32;
 /// batch-ownership path entirely (like the other byte ops).
 const OP_LOG_COUNT: u32 = 33;
 
+/// Metric label dimensions (`metrics().dimensions`, JSON `{"metric"}`, imbh 0.7.0) → one Arrow batch
+/// of `label`, `value` (both Utf8): the flat (name, value) pairs, sorted by name then value, which Go
+/// regroups into one `MetricDimension` per name. Flat rather than a nested list because upstream
+/// yields every key from a value it observed, so a key with no values cannot occur and the flattening
+/// loses nothing. Kind-agnostic — unlike evaluating a bare selector, it answers for a cumulative
+/// histogram too — and it reports the promoted `service` column under the `service` key, which is why
+/// it complements rather than replaces [`OP_METRIC_SERIES`]'s raw per-series attribute sets.
+const OP_METRIC_DIMENSIONS: u32 = 34;
+
 /// The `OP_SQL` request carries a Go-generated query id after the Db id so a terminal query error can
 /// be reported back out-of-band: `[8-byte db id][8-byte query id][UTF-8 SQL]`.
 static QUERY_ERRORS: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> =
@@ -1474,6 +1483,49 @@ async fn metric_series_handler(req: Vec<u8>, tx: BatchSender) {
     }
 }
 
+/// The distinct label dimensions of a metric → columns `label`, `value`, one row per (name, value)
+/// pair. imbh answers `Vec<(String, Vec<String>)>` sorted by name with each value list sorted; the
+/// flattening preserves that order, so Go can regroup by scanning runs of equal `label`.
+async fn metric_dimensions_handler(req: Vec<u8>, tx: BatchSender) {
+    let Some((db_id, query_id, payload)) = split_stream_req(&req) else {
+        return;
+    };
+    let r: MetricSeriesRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => return store_query_error(query_id, &format!("bad metric-dimensions request: {e}")),
+    };
+    let Some(db) = lookup_db(db_id) else {
+        return store_query_error(query_id, "unknown db handle");
+    };
+    let dims = match db.metrics().dimensions(&r.metric).await {
+        Ok(d) => d,
+        Err(e) => return store_query_error(query_id, &e.to_string()),
+    };
+    let mut labels = Vec::new();
+    let mut values = Vec::new();
+    for (label, vs) in dims {
+        for v in vs {
+            labels.push(label.clone());
+            values.push(v);
+        }
+    }
+    let schema = std::sync::Arc::new(Schema::new(vec![
+        Field::new("label", DataType::Utf8, false),
+        Field::new("value", DataType::Utf8, false),
+    ]));
+    let batch = match RecordBatch::try_new(
+        schema,
+        vec![
+            std::sync::Arc::new(StringArray::from(labels)) as ArrayRef,
+            std::sync::Arc::new(StringArray::from(values)),
+        ],
+    ) {
+        Ok(b) => b,
+        Err(e) => return store_query_error(query_id, &e.to_string()),
+    };
+    stream_batches(query_id, vec![batch], &tx).await;
+}
+
 /// All exemplars recorded for a metric → columns `time` (Int64), `value` (Float64), `trace_id`
 /// (Utf8, null when the exemplar has none), `span_id` (Utf8, null likewise), `attributes` (Utf8).
 async fn metric_exemplars_handler(req: Vec<u8>, tx: BatchSender) {
@@ -1833,6 +1885,9 @@ pub extern "C" fn imbhgo_init() {
         });
         sable::register_stream(OP_METRIC_SERIES, |req, tx| async move {
             metric_series_handler(req, tx).await
+        });
+        sable::register_stream(OP_METRIC_DIMENSIONS, |req, tx| async move {
+            metric_dimensions_handler(req, tx).await
         });
         sable::register_stream(OP_METRIC_EXEMPLARS, |req, tx| async move {
             metric_exemplars_handler(req, tx).await
