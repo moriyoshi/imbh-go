@@ -345,6 +345,13 @@ fmt.Println(r.Accepted, r.Rejected, r.Durable)
 Data is queryable immediately, before any `Flush()`. `Flush()` seals the in-memory buffer into an
 on-disk segment (to bound memory).
 
+`Close()` runs IMBH's clean shutdown — drain the async-ingest worker, join the background maintenance
+thread, a final seal, `commit_pending` — and **returns the error that shutdown reported**. The handle
+is released either way, so `Close()` is never retryable and a second call is a no-op returning `nil`.
+An error means the on-disk state is not the tidy post-shutdown one; it does not mean rows were lost.
+Whatever the final seal could not write stays in the WAL and replays on the next `Open` — the same
+state a crash would have left. `defer db.Close()` stays valid where you do not need to check.
+
 ### Backpressure
 
 By default ingest is unbounded and never refused. To cap concurrency, set a global in-flight limit
@@ -384,6 +391,7 @@ works but through `db.Query(ctx, sql)` rather than a dedicated method.
 | Backpressure-aware ingest | ✅ `TryIngestOTLP*`, `SetMaxInFlight`, `RuntimeStats` | `ErrBackpressure` at the cap |
 | Open in-memory / on-disk | ✅ `OpenInMemory`, `Open(path)` | |
 | `flush` (seal buffer → segment) | ✅ `Flush` | |
+| `close` (drain, join maintenance, final seal, `commit_pending`) | ✅ `Close() error` | the handle is released even when the shutdown errors; un-sealed rows stay in the WAL for the next open to replay |
 | Read-only open (`open_read_only`) | ✅ `OpenReadOnly` | many-reader / single-writer; writes on the handle are rejected |
 | Builder options (memory budget, WAL mode, retention, compression, maintenance, promote) | ✅ `OpenWith(DbOptions)` | host-runtime-`Handle` variants (async ingest, runtime-driven maintenance) deferred |
 | Flush policy (`DbBuilder::flush`, imbh 0.2.0) | ✅ `DbOptions.Flush` | imbh's spec string (`"interval=5s,wal=64MiB"`, or `"manual"`); needs `MaintenanceBackgroundNs` set, since that is what runs the scheduler |
@@ -445,6 +453,9 @@ common fields.
 
 Honest current state:
 
+- **API stability.** Pre-1.0, so breaking changes land in minor releases. Most recent: `(*DB).Close()`
+  now returns `error` instead of nothing — a failed final seal used to be silent. Existing
+  `defer db.Close()` call sites still compile.
 - **Packaging.** Consumed as external deps — imbh from crates.io (`0.1.1`) and sable git-pinned to a
   `main` commit — so no local checkouts are required to build. CI runs the standard gate on every push
   and pull request; cold build is minutes; the static archive is large.

@@ -1,6 +1,9 @@
 package imbhgo
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,7 +52,9 @@ func TestCloseSealsAndJoins(t *testing.T) {
 			buffered, sealed, len(bodies))
 	}
 
-	db.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 
 	reopened, err := Open(dir)
 	if err != nil {
@@ -69,7 +74,8 @@ func TestCloseSealsAndJoins(t *testing.T) {
 }
 
 // TestCloseIsIdempotent pins that the added shutdown work does not make a second Close() unsafe:
-// `Db::close` is idempotent on imbh's side, and the second call here finds no registry entry at all.
+// `Db::close` is idempotent on imbh's side, and the second call here finds no registry entry at all —
+// which reports success, so a doubled Close() never invents an error.
 func TestCloseIsIdempotent(t *testing.T) {
 	db, err := Open(t.TempDir())
 	if err != nil {
@@ -78,6 +84,72 @@ func TestCloseIsIdempotent(t *testing.T) {
 	if _, err := db.IngestOTLPLogs(makeLogsRequest(t, "checkout", []string{"x"})); err != nil {
 		t.Fatalf("IngestOTLPLogs: %v", err)
 	}
-	db.Close()
-	db.Close() // must not panic, hang, or double-free
+	if err := db.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := db.Close(); err != nil { // must not panic, hang, double-free, or report an error
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// TestCloseReportsShutdownError is the gate for the reporting half of `Close() error`: a shutdown
+// whose final seal fails must surface the cause instead of returning silently, which is what the
+// old `func (db *DB) Close()` signature forced (the Rust side dropped the `Result`).
+//
+// The failure is injected the way imbh's own `failed_seal_restores_buffer` test does it: a regular
+// file where the `logs/` partition directory has to be created makes the segment write's
+// `create_dir_all` fail. That is deterministic and portable — no chmod, so it behaves the same for
+// root and on Windows — and it fails the *seal*, which `Db::close()` propagates with `?`.
+//
+// The rows are not lost by this: they stay in the WAL, and the assertion below is that a reopen (with
+// the blocker removed) replays them. That is the whole point of the doc contract on Close — an error
+// means "the shutdown was not clean", not "your data is gone".
+func TestCloseReportsShutdownError(t *testing.T) {
+	dir := t.TempDir()
+	bodies := []string{"alpha", "bravo"}
+
+	db, err := OpenWith(DbOptions{Path: dir, Flush: "manual"})
+	if err != nil {
+		t.Fatalf("OpenWith: %v", err)
+	}
+	if _, err := db.IngestOTLPLogs(makeLogsRequest(t, "checkout", bodies)); err != nil {
+		t.Fatalf("IngestOTLPLogs: %v", err)
+	}
+
+	blocker := filepath.Join(dir, "logs")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0o644); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+
+	before := liveDBs()
+	err = db.Close()
+	if err == nil {
+		t.Fatal("Close returned nil, want the failed final seal reported")
+	}
+	if !strings.Contains(err.Error(), "imbhgo: close database: ") {
+		t.Fatalf("Close error = %q, want the wrapped form carrying the Rust-side cause", err)
+	}
+	// The handle is released even on a failed shutdown — Close is not retryable, so a caller must not
+	// be left holding a live id.
+	if after := liveDBs(); after != before-1 {
+		t.Fatalf("live DBs %d → %d across a failed Close, want one fewer (handle not released)",
+			before, after)
+	}
+	if n := pendingQueryErrors(); n != 0 {
+		t.Fatalf("pending query errors after Close = %d, want 0 (the cause slot must be drained)", n)
+	}
+
+	// Un-block and reopen: the rows the failed seal could not write are still in the WAL.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatalf("remove blocker: %v", err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if n := countLogs(t, reopened); n != int64(len(bodies)) {
+		t.Fatalf("log count after a failed Close + reopen = %d, want %d (WAL replay must not lose "+
+			"the un-sealed rows)", n, len(bodies))
+	}
 }

@@ -265,13 +265,18 @@ entries, now consolidated into `.agents/docs/LTM/`. Cross-referenced to the LTM 
 - [ ] **Pending ASAN/LSan leak gate.** A sanitizer-based third leak check is still on the wishlist (the counter
       + Valgrind gates cover shell + buffer today). Design new FFI tests so they can also run under a sanitizer.
       *(LTM: leak-uaf-verification)*
-- [ ] **Surface a close error from `(*DB).Close()`.** `imbhgo_close` now runs `Db::close()` (drain, join the
-      maintenance thread, final `seal()`, `commit_pending()`) but drops its `Result`, because the Go signature
-      is `func (db *DB) Close()` with no return. A failed final seal is therefore silent; the rows stay in the
-      WAL for the next open to replay — the same state a crash leaves, and how imbh itself treats a
-      `commit_pending` failure at close — so this is a reporting gap, not a durability one. Fixing it means
-      changing the Go signature (breaking) or adding a second method (`CloseErr`? `Shutdown() error`?), plus
-      deciding what `defer db.Close()` should do with the error. Worth doing before v1. *(2026-08-09 entry)*
+- [x] **Surface a close error from `(*DB).Close()`.** ✅ 2026-08-09. Taken as the **breaking signature
+      change**, not a second method: `func (db *DB) Close() error`, since a `CloseErr`/`Shutdown` twin would
+      leave the silent spelling as the one every caller already types. The ABI grew to
+      `imbhgo_close(id, err_id) -> u64` — `1` clean, `0` failed with the cause in the same
+      `QUERY_ERRORS` slot the opens use (`store_open_error` renamed `store_direct_error`, since it is now
+      the shared convention for direct C calls: **`0` is the failure return**). The handle leaves the
+      registry either way, so Close is not retryable and a second call is a no-op returning nil.
+      `defer db.Close()` still compiles unchanged, which is why no call site needed touching.
+      `TestCloseReportsShutdownError` injects the failure the way imbh's own `failed_seal_restores_buffer`
+      does — a regular file where the `logs/` partition dir must be created — so it is deterministic,
+      root-safe, and portable, and it also asserts the non-durability claim (reopen replays the un-sealed
+      rows) plus handle release and slot drain. *(2026-08-09 entries)*
 - [~] **Confirm darwin/windows prebuilt link libs.** The sable half is **done upstream** ✅ 2026-07-26:
       `link_extern.go` on `main` is now GOOS-gated (`#cgo linux: -lgcc_s -lutil -lrt -lpthread -lm -ldl`,
       `#cgo darwin: -liconv`, `#cgo windows: -lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp`) instead of

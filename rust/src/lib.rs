@@ -140,15 +140,17 @@ fn store_query_error(query_id: u64, msg: &str) {
         .insert(query_id, msg.as_bytes().to_vec());
 }
 
-/// Record why an open failed under `err_id`, and return the 0 handle the ABI reports as "error".
+/// Record why a direct C call failed under `err_id`, and return the `0` that ABI reports as "error".
 ///
-/// The `imbhgo_open*` entry points are direct C calls, not sable ops, so they have only a `u64`
-/// return with no room for a message — every failure used to collapse to `0` and Go had to invent
-/// "open database at <path> failed", discarding the actual cause (wrong permissions, another writer
-/// holding `writer.lock`, an unsupported platform). Go therefore passes a caller-allocated id, drawn
-/// from the same counter as query ids so the two can share one slot map, and fetches the message
-/// through the existing `OP_QUERY_ERROR` byte-Call. `err_id == 0` means the caller does not want it.
-fn store_open_error(err_id: u64, e: impl std::fmt::Display) -> u64 {
+/// The `imbhgo_open*` and `imbhgo_close` entry points are direct C calls, not sable ops, so they have
+/// only a `u64` return with no room for a message — every open failure used to collapse to `0` and Go
+/// had to invent "open database at <path> failed", discarding the actual cause (wrong permissions,
+/// another writer holding `writer.lock`, an unsupported platform). Go therefore passes a
+/// caller-allocated id, drawn from the same counter as query ids so the two can share one slot map,
+/// and fetches the message through the existing `OP_QUERY_ERROR` byte-Call. `err_id == 0` means the
+/// caller does not want it. Note the shared convention this imposes on every such entry point: **`0`
+/// is the failure return** — a handle id for the opens, a success flag for the close.
+fn store_direct_error(err_id: u64, e: impl std::fmt::Display) -> u64 {
     if err_id != 0 {
         store_query_error(err_id, &e.to_string());
     }
@@ -1905,17 +1907,17 @@ pub extern "C" fn imbhgo_init() {
 }
 
 /// Open an ephemeral in-memory Db; returns its handle id (0 on error, with the cause recorded under
-/// `err_id` — see [`store_open_error`]).
+/// `err_id` — see [`store_direct_error`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn imbhgo_open_memory(err_id: u64) -> u64 {
     match Db::in_memory().open() {
         Ok(db) => insert_db(db),
-        Err(e) => store_open_error(err_id, e),
+        Err(e) => store_direct_error(err_id, e),
     }
 }
 
 /// Open an on-disk Db at the UTF-8 path `[ptr,len)`; returns its handle id (0 on error, with the
-/// cause recorded under `err_id` — see [`store_open_error`]).
+/// cause recorded under `err_id` — see [`store_direct_error`]).
 ///
 /// # Safety
 /// `ptr` must point to at least `len` initialized bytes for the duration of the call (a valid UTF-8
@@ -1924,11 +1926,11 @@ pub extern "C" fn imbhgo_open_memory(err_id: u64) -> u64 {
 pub unsafe extern "C" fn imbhgo_open(ptr: *const u8, len: usize, err_id: u64) -> u64 {
     let path = match std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }) {
         Ok(p) => p,
-        Err(e) => return store_open_error(err_id, format_args!("path is not valid UTF-8: {e}")),
+        Err(e) => return store_direct_error(err_id, format_args!("path is not valid UTF-8: {e}")),
     };
     match Db::builder(path).open() {
         Ok(db) => insert_db(db),
-        Err(e) => store_open_error(err_id, e),
+        Err(e) => store_direct_error(err_id, e),
     }
 }
 
@@ -1944,11 +1946,11 @@ pub unsafe extern "C" fn imbhgo_open(ptr: *const u8, len: usize, err_id: u64) ->
 pub unsafe extern "C" fn imbhgo_open_read_only(ptr: *const u8, len: usize, err_id: u64) -> u64 {
     let path = match std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len) }) {
         Ok(p) => p,
-        Err(e) => return store_open_error(err_id, format_args!("path is not valid UTF-8: {e}")),
+        Err(e) => return store_direct_error(err_id, format_args!("path is not valid UTF-8: {e}")),
     };
     match Db::open_read_only(path) {
         Ok(db) => insert_db(db),
-        Err(e) => store_open_error(err_id, e),
+        Err(e) => store_direct_error(err_id, e),
     }
 }
 
@@ -1967,11 +1969,11 @@ pub unsafe extern "C" fn imbhgo_open_opts(ptr: *const u8, len: usize, err_id: u6
     let json = unsafe { std::slice::from_raw_parts(ptr, len) };
     let w: DbOptionsWire = match serde_json::from_slice(json) {
         Ok(w) => w,
-        Err(e) => return store_open_error(err_id, format_args!("bad options JSON: {e}")),
+        Err(e) => return store_direct_error(err_id, format_args!("bad options JSON: {e}")),
     };
     match build_db(w) {
         Ok(db) => insert_db(db),
-        Err(e) => store_open_error(err_id, e),
+        Err(e) => store_direct_error(err_id, e),
     }
 }
 
@@ -2092,9 +2094,14 @@ fn build_db(w: DbOptionsWire) -> imbh::Result<Arc<Db>> {
     b.open()
 }
 
-/// Close a Db handle: run imbh's clean shutdown, then drop the registry's reference. Unknown ids are
-/// ignored, and closing twice is harmless (`Db::close` is idempotent, and the second call finds no
-/// entry).
+/// Close a Db handle: run imbh's clean shutdown, then drop the registry's reference. Returns `1` if
+/// the shutdown was clean and `0` if it reported an error, whose message is stashed under `err_id`
+/// for Go to fetch through `OP_QUERY_ERROR` (see [`store_direct_error`] for the convention). Unknown
+/// ids report success, so closing twice is harmless (`Db::close` is idempotent, and the second call
+/// finds no entry).
+///
+/// The handle leaves the registry either way: an errored shutdown is still a shutdown, so there is no
+/// "half-open" state a caller could retry against, and the id is dead on return regardless.
 ///
 /// This used to be the `remove` alone, which is **not** a close: `imbh::Db` has no `Drop` impl, so
 /// dropping the last `Arc` skips everything `Db::close()` exists to do — draining the async-ingest
@@ -2118,17 +2125,20 @@ fn build_db(w: DbOptionsWire) -> imbh::Result<Arc<Db>> {
 /// binding ever builds; `Maintenance::Runtime` is deliberately unsupported), so there is no task to
 /// await on a runtime we are blocking.
 ///
-/// The `Result` is dropped because Go's `Close()` returns nothing. A failed final seal leaves the
-/// rows in the WAL for the next open to replay — the same state a crash would have left — which is
-/// how imbh itself treats a `commit_pending` failure at close. Surfacing it would mean changing the
-/// Go signature; see TODO.md.
+/// A failed shutdown is a reporting matter, not a durability one: the rows stay in the WAL for the
+/// next open to replay — the same state a crash would have left, and how imbh itself treats a
+/// `commit_pending` failure at close. It used to be silent, because Go's `Close()` returned nothing;
+/// Go's signature is now `Close() error` and this reports through `err_id`.
 #[unsafe(no_mangle)]
-pub extern "C" fn imbhgo_close(id: u64) {
+pub extern "C" fn imbhgo_close(id: u64, err_id: u64) -> u64 {
     // Take the handle out of the registry *before* closing, so the (potentially slow) seal does not
     // hold the map lock against every other op's `lookup_db`.
     let db = DBS.lock().unwrap().remove(&id);
     let Some(db) = db else {
-        return;
+        return 1;
     };
-    let _ = db.blocking().close();
+    match db.blocking().close() {
+        Ok(()) => 1,
+        Err(e) => store_direct_error(err_id, e),
+    }
 }

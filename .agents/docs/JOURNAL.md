@@ -1199,3 +1199,58 @@ lock. Full suite green under `-race`, root package 5.1s → 6.8s for the 150 ext
 `go build`, `go vet`, `go test -tags sable_extern_lib -race -count=1 ./...` (72 root tests now,
 including the three leak / UAF gates and the two new close gates), the quickstart example, and
 `scripts/check-version.sh`.
+
+## 2026-08-09 — `Close() error`: the reporting half of the close fix, taken as a v0.x signature break
+
+Follow-on to the entry above, which made `imbhgo_close` run imbh's real `Db::close()` but dropped its
+`Result` because `func (db *DB) Close()` had nowhere to put one. That was the last open item on the
+close work, and the user's call was explicit: compatibility breaks are acceptable during v0.x.
+
+**Signature change, not a second method.** The alternative was a `CloseErr()`/`Shutdown() error` twin
+alongside the silent `Close()`. Rejected: the silent spelling is the one every caller already types
+and every example already shows, so a twin leaves the default path silent forever and the API carrying
+two names for one operation. `Close() error` makes the reporting path the default and the discarding
+path explicit — and, usefully for a break, `defer db.Close()` still compiles, so **not one call site in
+this repo needed touching** (13 test files, the README, the quickstart). The break is real but it only
+bites code that vets for unchecked errors.
+
+**The ABI grew an `err_id`, reusing the open path's convention.** `imbhgo_close(id, err_id) -> u64`:
+`1` for a clean shutdown, `0` with the cause stashed under `err_id` in the same `QUERY_ERRORS` slot map
+the opens use and Go fetches through `OP_QUERY_ERROR`. A direct C call has only a `u64` return, so this
+is the same out-of-band shape `imbhgo_open*` already needed for exactly the same reason. The helper was
+therefore renamed `store_open_error` → `store_direct_error` and its doc generalized, because it now
+states a convention that spans entry points rather than a fact about opening: **`0` is the failure
+return** — a handle id for the opens, a success flag for the close.
+
+**The handle is released even when the shutdown errors.** `imbhgo_close` removes the registry entry
+*before* closing (it already did, to keep the seal off the map lock), and that ordering is now a
+documented API property rather than an implementation detail: an errored shutdown is still a shutdown,
+there is no half-open state to retry against, and a caller must not be left holding a live id it cannot
+free. So Close is not retryable and a second call is a no-op returning nil — an unknown id reports
+success, which is also what keeps `TestCloseIsIdempotent` honest (a doubled Close must not invent an
+error).
+
+**What an error means, and the test says so.** A failed final seal is a reporting matter, not data
+loss: the rows stay in the WAL and replay on the next open, the state a crash leaves, and how imbh
+itself treats a `commit_pending` failure at close. `TestCloseReportsShutdownError` asserts both halves
+— the error surfaces *and* a reopen finds the rows — so the doc contract on `Close` is executable
+rather than a claim in a comment.
+
+**Injecting the failure.** Borrowed from imbh's own `failed_seal_restores_buffer`: write a regular file
+where the `logs/` partition directory has to be created, and the segment write's `create_dir_all`
+fails. Preferred over the obvious chmod-the-directory trick because it is deterministic, behaves the
+same for root (chmod is a no-op there, so that test would silently stop testing anything in a container
+running as root), and works identically on Windows — where the release matrix now has a real gate. It
+fails the *seal*, which `Db::close()` propagates with `?` (unlike `commit_pending`, whose failure imbh
+deliberately swallows), and the message that reaches Go is the real one: `imbhgo: close database:
+storage error: I/O error: Not a directory (os error 20)`. The test also checks `liveDBs()` drops by one
+across the failed close and that `pendingQueryErrors()` drains to 0, so neither the handle nor the
+cause slot leaks on the error path.
+
+**Gate.** `cargo build --release`, `cargo clippy --release -- -D warnings` clean, `gofmt -l` clean,
+`go build`, `go vet`, `go test -tags sable_extern_lib -race -count=1 ./...` green (73 root tests, one
+more than before), the quickstart example, and `scripts/check-version.sh`. Docs updated in step:
+`ARCHITECTURE.md`'s registry paragraph (the `Result` is no longer dropped), the README's ingest /
+lifecycle prose, its coverage matrix (a `close` row), and a new **API stability** bullet under
+Limitations recording the break for v0.x consumers. `internal/release.Version` is untouched — tagging
+is a deliberate, separate act.
