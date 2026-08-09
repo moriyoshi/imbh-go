@@ -59,10 +59,17 @@ type DbOptions struct {
 	WalMode string `json:"wal_mode,omitempty"`
 	// WalIntervalNs is the flush interval when WalMode == "interval".
 	WalIntervalNs int64 `json:"wal_interval_ns,omitempty"`
-	// RetentionDays drops data older than N days (0 = keep, unless MaxDiskBytes bounds it).
+	// RetentionDays drops data older than N days. Since imbh 0.8.0 retention is durable database
+	// state, so leaving this and MaxDiskBytes at 0 *inherits* the policy the database already carries
+	// rather than resetting it to keep-everything — two handles on one directory must not disagree
+	// about when data is deleted, and an external housekeeper has to be able to learn the host's
+	// policy. Set ResetRetention to clear it instead. Retention reports what is in effect.
 	RetentionDays uint64 `json:"retention_days,omitempty"`
-	// MaxDiskBytes bounds on-disk segment bytes (0 = unbounded).
+	// MaxDiskBytes bounds on-disk segment bytes (0 = no size bound; see RetentionDays on inheritance).
 	MaxDiskBytes uint64 `json:"max_disk_bytes,omitempty"`
+	// ResetRetention clears the database's stored retention policy back to keep-everything, the one
+	// thing an omitted RetentionDays/MaxDiskBytes can no longer express. Takes precedence over both.
+	ResetRetention bool `json:"reset_retention,omitempty"`
 	// Refresh controls read-only snapshot refresh: "onquery", "manual", or "ttl" (with RefreshTtlNs).
 	Refresh string `json:"refresh,omitempty"`
 	// RefreshTtlNs is the refresh TTL when Refresh == "ttl".
@@ -96,7 +103,16 @@ type DbOptions struct {
 	// PromoteKeys promotes the given attribute keys to dedicated columns. Reserved names (including
 	// "service") are dropped by imbh, and "service.name" needs no promotion: since imbh 0.3.0 both
 	// spellings resolve to the built-in service column in every group-by and attribute predicate.
+	//
+	// Since imbh 0.8.0 the promoted set is durable database state, so an empty PromoteKeys inherits
+	// the database's set rather than demoting everything (set ResetPromote for that), and a read-only
+	// open ignores this field entirely — a reader adopts the durable set, because a reader that
+	// disagreed with the writer would be reading the same segments a different way. SetPromoted
+	// changes the set on a live database; Promoted reports it.
 	PromoteKeys []string `json:"promote_keys,omitempty"`
+	// ResetPromote demotes every promoted key at open — the empty-set spelling an omitted PromoteKeys
+	// can no longer express. Takes precedence over PromoteKeys. Ignored on a read-only open.
+	ResetPromote bool `json:"reset_promote,omitempty"`
 }
 
 // OpenWith opens a durable database configured by opts (imbh: Db::builder(path) + setters).

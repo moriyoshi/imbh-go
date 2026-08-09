@@ -10,6 +10,9 @@ package imbhgo
 // Both segment orders are covered: promoting a key between seals (the second segment is wider) and
 // dropping one (the second is narrower). The assertions read the attributes back, not just the row
 // count, since the mislabeling failure preserved the count.
+//
+// It doubles as the gate on imbh 0.8.0's read-side fallback for a newly promoted key — see the
+// `promote_a_key_between_seals` case, whose expected count changed with that release.
 
 import (
 	"context"
@@ -61,17 +64,23 @@ func TestCompactionAcrossAPromotedKeyChange(t *testing.T) {
 		// The later segment carries a promoted column the first does not: pre-0.6.0 this truncated it
 		// away (narrow schema applied positionally to a wider batch) or panicked.
 		//
-		// `tenant` is promoted only for the second run, and imbh's null-fill is deliberately not a
-		// back-fill (its ARCHITECTURE.md §6.1): a promoted column is projected from `attributes` at
-		// ingest only, so the first run's rows keep a NULL `tenant` column through compaction and a
-		// promoted-key predicate does not match them — exactly what the same query returned before
-		// compaction, which is the property that makes compaction answer-preserving. Their value is
-		// still in the attributes JSON, asserted separately below.
+		// `tenant` is promoted only for the second run, so the first run's rows have no column for it.
+		// **imbh 0.8.0 changed what that means, and this case is where it shows.** Promotion is still
+		// not a back-fill — a promoted column is projected from `attributes` at ingest — but a promoted
+		// key now compiles to `CASE WHEN "k" IS NOT NULL THEN "k" ELSE json_get_str(attributes, $k) END`,
+		// so the predicate reads the key out of the JSON blob on exactly the rows whose segment predates
+		// the promotion. Until then it emitted only the column form and silently matched *nothing*
+		// there: every host that edited its promote list between runs lost its history to a query that
+		// returned a smaller number rather than an error. This case asserted that 0 (`"acme": 0`) and
+		// called it answer-preserving, which was true of compaction and false of the answer.
+		// Compaction reinforces it from the other side in 0.8.0 — a merged segment derives the missing
+		// column from the retained JSON instead of null-filling it, so the fallback stops being
+		// permanent for the rows it rewrites.
 		{
 			name: "promote_a_key_between_seals", firstPromote: []string{"region"}, secondPromote: []string{"region", "tenant"},
 			wantCounts: map[string]map[string]uint64{
 				"region": {"us": 2, "eu": 2},       // promoted for both runs: every row has the column
-				"tenant": {"acme": 0, "globex": 2}, // promoted for the second run only
+				"tenant": {"acme": 2, "globex": 2}, // promoted for the second run only; the first run's rows answer through the JSON fallback
 			},
 		},
 		// The reverse order, where the first segment is the wider one. `tenant` is not promoted in the

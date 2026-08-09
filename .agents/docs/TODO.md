@@ -262,6 +262,24 @@ entries, now consolidated into `.agents/docs/LTM/`. Cross-referenced to the LTM 
 - [ ] **PromQL metric-name sanitization.** Resolution is 1:1 + dots→underscores only, not full Prometheus name
       sanitization — a known follow-on if broader Prometheus name compatibility is wanted.
       *(LTM: lgtm-query-languages)*
+- [ ] **Out-of-process housekeeping: only the commit half is surfaced.** `CommitPending` (imbh 0.8.0,
+      v0.8.0 here) applies records an external preparer left behind, and `Maintain` now does it on every
+      pass. The *prepare* half (`prepare_pending` — read the segments, write the rewrite, leave a record)
+      lives behind imbh's `imbh-housekeeper` binary and its `housekeeping` feature, not the facade, so a
+      Go host today runs that binary out of process or compacts in process. Surface it if a host wants to
+      prepare from Go — it needs the feature switched on and a design for where the work runs, since the
+      point of the split is that it is *not* on the writer. *(JOURNAL 2026-08-09, v0.8.0 prep)*
+- [ ] **`AttributeStats` returns data, not a rendering.** imbh ships `imbh_attrstats::text::render` (the
+      human-readable table its CLI and TUI print); the binding surfaces only the report and the two
+      verdicts, so a Go caller formats its own. Worth mirroring only if a consumer asks — the report is
+      the contract, and a text table is the thing most likely to drift without anyone noticing.
+      *(JOURNAL 2026-08-09, v0.8.0 prep)*
+- [ ] **`DbOptions.PromoteKeys` / `RetentionDays` changed meaning in v0.8.0** — omitted now *inherits*
+      the database's durable setting rather than resetting it, per imbh 0.8.0. `ResetPromote` /
+      `ResetRetention` are the explicit clears. This is a behavior break with no compile error attached
+      for a consumer that relied on "unset means empty", so it is called out in the README's coverage
+      matrix and the release notes; watch for a consumer report, since nothing can detect it for them.
+      *(JOURNAL 2026-08-09, v0.8.0 prep)*
 - [ ] **Pending ASAN/LSan leak gate.** A sanitizer-based third leak check is still on the wishlist (the counter
       + Valgrind gates cover shell + buffer today). Design new FFI tests so they can also run under a sanitizer.
       *(LTM: leak-uaf-verification)*
