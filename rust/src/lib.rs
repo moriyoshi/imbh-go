@@ -2092,8 +2092,43 @@ fn build_db(w: DbOptionsWire) -> imbh::Result<Arc<Db>> {
     b.open()
 }
 
-/// Close (drop) a Db handle. Unknown ids are ignored.
+/// Close a Db handle: run imbh's clean shutdown, then drop the registry's reference. Unknown ids are
+/// ignored, and closing twice is harmless (`Db::close` is idempotent, and the second call finds no
+/// entry).
+///
+/// This used to be the `remove` alone, which is **not** a close: `imbh::Db` has no `Drop` impl, so
+/// dropping the last `Arc` skips everything `Db::close()` exists to do — draining the async-ingest
+/// worker, **joining the background maintenance thread**, the final `seal()`, and `commit_pending()`.
+/// Two consequences, one visible and one not:
+///
+///   * A `Close()` on a durable database gave no guarantee the buffer had been sealed. Nothing was
+///     lost (the WAL replays on the next open), but the on-disk state after a clean shutdown was
+///     whatever the last scheduled seal happened to leave.
+///   * `Close()` returned while the maintenance thread was still running. That thread holds the WAL
+///     and segment files it is mid-seal on, and on Windows an open handle blocks `unlink`, so a test
+///     that removes its temp directory right after `Close()` fails with "The directory is not
+///     empty" — which is how this surfaced (a flaky `gate windows/amd64`, invisible on Linux, where
+///     unlinking an open file is legal). `Db::close()` joins the thread, so on return there is no
+///     imbh-owned thread left touching the directory.
+///
+/// Blocking here is safe and deliberate. `Db::close()` is async, so it runs on the owned
+/// current-thread runtime `blocking()` supplies — which requires *not* being inside an async runtime,
+/// and is satisfied because Go calls this straight through cgo rather than from a sable handler.
+/// The join it performs is of an OS thread (`Maintenance::Background` is the only variant this
+/// binding ever builds; `Maintenance::Runtime` is deliberately unsupported), so there is no task to
+/// await on a runtime we are blocking.
+///
+/// The `Result` is dropped because Go's `Close()` returns nothing. A failed final seal leaves the
+/// rows in the WAL for the next open to replay — the same state a crash would have left — which is
+/// how imbh itself treats a `commit_pending` failure at close. Surfacing it would mean changing the
+/// Go signature; see TODO.md.
 #[unsafe(no_mangle)]
 pub extern "C" fn imbhgo_close(id: u64) {
-    let _ = DBS.lock().unwrap().remove(&id);
+    // Take the handle out of the registry *before* closing, so the (potentially slow) seal does not
+    // hold the map lock against every other op's `lookup_db`.
+    let db = DBS.lock().unwrap().remove(&id);
+    let Some(db) = db else {
+        return;
+    };
+    let _ = db.blocking().close();
 }

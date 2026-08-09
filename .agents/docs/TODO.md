@@ -265,6 +265,13 @@ entries, now consolidated into `.agents/docs/LTM/`. Cross-referenced to the LTM 
 - [ ] **Pending ASAN/LSan leak gate.** A sanitizer-based third leak check is still on the wishlist (the counter
       + Valgrind gates cover shell + buffer today). Design new FFI tests so they can also run under a sanitizer.
       *(LTM: leak-uaf-verification)*
+- [ ] **Surface a close error from `(*DB).Close()`.** `imbhgo_close` now runs `Db::close()` (drain, join the
+      maintenance thread, final `seal()`, `commit_pending()`) but drops its `Result`, because the Go signature
+      is `func (db *DB) Close()` with no return. A failed final seal is therefore silent; the rows stay in the
+      WAL for the next open to replay — the same state a crash leaves, and how imbh itself treats a
+      `commit_pending` failure at close — so this is a reporting gap, not a durability one. Fixing it means
+      changing the Go signature (breaking) or adding a second method (`CloseErr`? `Shutdown() error`?), plus
+      deciding what `defer db.Close()` should do with the error. Worth doing before v1. *(2026-08-09 entry)*
 - [~] **Confirm darwin/windows prebuilt link libs.** The sable half is **done upstream** ✅ 2026-07-26:
       `link_extern.go` on `main` is now GOOS-gated (`#cgo linux: -lgcc_s -lutil -lrt -lpthread -lm -ldl`,
       `#cgo darwin: -liconv`, `#cgo windows: -lkernel32 -lntdll -luserenv -lws2_32 -ldbghelp`) instead of

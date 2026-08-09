@@ -23,7 +23,7 @@ for _, e := range logs {
 
 > **Status: early but working.** The full path — open → ingest → SQL, typed queries, **and the LGTM
 > query languages (PromQL / LogQL / TraceQL)**, all zero-copy → errors → cancellation → backpressure —
-> is implemented and tested (70 tests under `-race`, including on-disk durability, concurrency-under-load,
+> is implemented and tested (72 tests under `-race`, including on-disk durability, concurrency-under-load,
 > and the admin / lifecycle / cursor-paging surface), and the memory-ownership protocol is leak-verified
 > two independent ways (an in-process counter and a Valgrind gate). **Dependencies are now external** —
 > imbh from crates.io and sable git-pinned — so it builds without local checkouts, and CI

@@ -1127,3 +1127,75 @@ introduced a capability). `README.md`'s stale "46 tests" claim was corrected to 
 
 **Not committed or tagged.** The tree is prepared and green; committing, the release PR, and the tag
 push remain the maintainer's, per the repo protocol.
+
+## 2026-08-09 — the v0.7.0 PR's Windows failure was not the re-pin, and the thing under it was `Close()`
+
+**The symptom.** `gate windows/amd64` failed on PR #12 (run 31300998292) at `go test -race`; every
+other leg was green. The test itself passed all of its assertions in 0.42s. What failed was Go's
+teardown:
+
+```
+--- FAIL: TestFlushPolicySealsOnItsOwnClock (0.42s)
+    testing.go:1464: TempDir RemoveAll cleanup: unlinkat C:\...\001: The directory is not empty.
+```
+
+**Ruling out the re-pin first, because that is what the PR changed.** `crates/imbh-storage` — the WAL
+/ segment / flush path — has *zero* changes between imbh v0.6.0 and v0.7.0, and the diff to
+`crates/imbh/src/lib.rs` is entirely inside `mod tests` (two new test functions). The only production
+code in the 0.6.0 → 0.7.0 window that reaches this binding is `imbh-core`'s canonical JSON and
+`metrics.rs`'s new `dimensions`. Re-running the identical commit went green, confirming a race rather
+than a regression. Worth keeping as a method: on a red CI leg, diff the *upstream* over the version
+window before theorising, since "the thing I changed" is the cheapest hypothesis to falsify.
+
+**What was actually wrong, and it long predates this PR.** `imbhgo_close(id)` was
+`DBS.lock().unwrap().remove(&id)` and nothing more. That is not a close. `imbh::Db` has **no `Drop`
+impl**, so dropping the last `Arc` runs none of what `Db::close()` exists to do: drain the
+async-ingest worker, **join the background maintenance thread**, `seal()` a final time, and
+`commit_pending()`. Two consequences, only one of which anyone could see:
+
+- `Close()` on a durable database gave no guarantee the buffer had been sealed. Nothing was lost — the
+  WAL replays at the next open — but the on-disk shape after a *clean* shutdown was whatever the last
+  scheduled seal happened to leave.
+- `Close()` returned while imbh's maintenance thread was still running. That thread holds the files it
+  is mid-seal on, and on Windows an open handle blocks `unlink`, so a test removing its temp directory
+  immediately after `Close()` loses the race. On Linux unlinking an open file is legal, so the same
+  bug has no symptom — which is exactly why it survived this long, and a reminder that the Windows leg
+  earns its 150-minute timeout by observing things the Linux legs *cannot*.
+
+`TestFlushPolicySealsOnItsOwnClock` is the test that exposes it because it is the one running a
+`tick=10ms` scheduler: the window in which the worker is mid-tick at `Close()` is widest there.
+
+**The fix.** `imbhgo_close` now takes the handle out of the registry (releasing the map lock before
+the slow part, so a seal cannot block every other op's `lookup_db`) and then runs
+`db.blocking().close()`. Three things make blocking there correct rather than merely convenient:
+`Db::blocking()` documents "do not call from inside an async runtime", and Go calls `imbhgo_close`
+**straight through cgo** rather than from a sable handler, so we are on a Go-owned thread with no
+ambient runtime; the join `close()` performs is of an *OS thread*, because `Maintenance::Background` is
+the only variant this binding ever builds (`Maintenance::Runtime`, the `MaintHandle::Task` case, stays
+deliberately unsupported), so there is no task to await on the runtime we are blocking; and `close()`
+is idempotent, so a double `Close()` is safe — the second call finds no registry entry anyway.
+
+The `Result` is dropped, because Go's `Close()` returns nothing. A failed final seal leaves the rows
+in the WAL for the next open, the same state a crash would leave, which is how imbh itself treats a
+`commit_pending` failure at close. Changing that means changing the Go signature; filed in `TODO.md`.
+
+**Testing something whose symptom is invisible on the platform you develop on.** Neither property —
+a joined thread, a released handle — is observable from Go, and the *failure* is only observable on
+Windows. So `close_shutdown_test.go` asserts the one consequence that is portable and that only a real
+close produces: with `Flush: "manual"` every automatic trigger is off, so if a reopen finds the rows
+in **segments** rather than the buffer, `Close()` must have sealed them. `MaintenanceBackgroundNs` is
+set to an hour — long enough that it cannot be what sealed, while still giving `close()` a thread to
+join, so the join path is exercised rather than the trivial no-worker case. The gate was verified by
+reverting the Rust change and rebuilding: it fails with `buffered=3 sealed=0` against the old
+behaviour and passes with the fix. A regression test that has never been seen to fail is a guess.
+
+**A risk that did not materialise.** `close()` now blocks on a final `seal()`, which takes the storage
+write lock — so the worry was a deadlock against the leak gates, where `TestNoLeak` closes a cursor
+without draining and then immediately closes the DB 150 times. It is fine: `rows.Close()` drops the
+receiver, the handler's `tx.send` fails, and it breaks and drops its `Arc` before `close()` needs the
+lock. Full suite green under `-race`, root package 5.1s → 6.8s for the 150 extra real closes.
+
+**Gate.** `cargo build --release`, `cargo clippy --release -- -D warnings`, `gofmt -l` clean,
+`go build`, `go vet`, `go test -tags sable_extern_lib -race -count=1 ./...` (72 root tests now,
+including the three leak / UAF gates and the two new close gates), the quickstart example, and
+`scripts/check-version.sh`.

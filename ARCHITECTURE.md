@@ -112,7 +112,7 @@ This **query-id-keyed byte-`Call` side-channel generalizes**: any scalar a strea
 
 Reads run through `register_stream`: the handler runs the IMBH stream and `tx.send(export_batch(b))`s each batch; a send error means Go dropped the receiver (closed the cursor), which breaks the loop and drops the IMBH stream, releasing its pinned snapshot. Ingest stays on the copying byte `Call` because OTLP bytes are decoded to Arrow immediately, so zero-copy-in buys nothing.
 
-The `imbhgo` crate owns a `HashMap<u64, Arc<imbh::Db>>` keyed by an opaque id; `imbhgo_open` / `imbhgo_open_memory` insert and return an id, `imbhgo_close` removes it. Every request is prefixed with the 8-byte db id so the stateless stream handler can recover its `Db`. Opening is a synchronous cgo call, not a sable await.
+The `imbhgo` crate owns a `HashMap<u64, Arc<imbh::Db>>` keyed by an opaque id; `imbhgo_open` / `imbhgo_open_memory` insert and return an id, `imbhgo_close` removes it **and then runs `Db::close()`** on the handle it took out. The close is not incidental: `imbh::Db` has no `Drop` impl, so dropping the last `Arc` would skip the async-ingest drain, the join of the background maintenance thread, the final `seal()`, and `commit_pending()`. It runs on the owned current-thread runtime `Db::blocking()` supplies, which is legal precisely because Go calls `imbhgo_close` straight through cgo rather than from inside a sable handler. Its `Result` is dropped, since Go's `Close()` returns nothing — a failed final seal leaves the rows in the WAL for the next open to replay. Every request is prefixed with the 8-byte db id so the stateless stream handler can recover its `Db`. Opening is a synchronous cgo call, not a sable await.
 
 **Init ordering.** `imbhgo_init()` must `register_stream` **before** sable builds its runtime. It is idempotent (guarded by a `Once`) and called from the Go package's `init()` immediately before `sable.Init()`. Registration is explicit rather than `#[ctor]`-based, for deterministic ordering with no extra dependency.
 
@@ -126,7 +126,7 @@ uint64_t imbhgo_open_memory(void);                       // open in-memory Db �
 uint64_t imbhgo_open(const uint8_t *path, size_t len);   // open on-disk Db → id (0 = error)
 uint64_t imbhgo_open_read_only(const uint8_t *path, size_t len);  // reader Db (no writer lock) → id
 uint64_t imbhgo_open_opts(const uint8_t *json, size_t len);       // DbBuilder options (JSON) → id
-void     imbhgo_close(uint64_t id);                      // drop a Db handle
+void     imbhgo_close(uint64_t id);                      // clean-close + drop a Db handle
 void     imbhgo_shell_free(uint64_t ptr);                // taken-path free (see §6)
 int64_t  imbhgo_live_batches(void);                      // leak gate: live FfiBatch shells (0 quiesced)
 uint64_t imbhgo_live_dbs(void);                          // leak gate: open Db handles
