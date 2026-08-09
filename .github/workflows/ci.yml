@@ -36,9 +36,21 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The version check compares against the newest published tag, and a shallow checkout
+          # carries none.
+          fetch-depth: 0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: ${{ env.GO_VERSION }}
+
+      # First, because it is the check whose failure is unrecoverable if it escapes. release.yml
+      # compares the pushed tag against internal/release.Version, but only *after* the push, and a
+      # pushed tag is permanent — the module proxy caches it immutably even when the release fails,
+      # which is how v0.5.0 was burned. Running here means a half-applied bump, or a version that has
+      # gone backwards past a published tag, cannot reach main in the first place.
+      - name: version consistency
+        run: bash scripts/check-version.sh
 
       - name: gofmt
         run: |

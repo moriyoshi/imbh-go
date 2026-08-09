@@ -18,6 +18,9 @@ const (
 	opMetricSeries    uint32 = 18
 	opMetricExemplars uint32 = 19
 	opLogVolume       uint32 = 20
+	// Out of sequence with the block above: 21–33 were taken by later ops (trace search, the admin
+	// surface, log paging) before this one existed.
+	opMetricDimensions uint32 = 34
 )
 
 // MetricInfo is one metric's catalog entry: its name, unit, temporality ("" when the kind carries
@@ -100,6 +103,67 @@ func (db *DB) MetricSeries(ctx context.Context, metric string) ([]string, error)
 		return nil, err
 	}
 	return collectStringColumn(rows, "labels")
+}
+
+// MetricDimension is one label axis of a metric: the label name and the distinct values series of
+// that metric carry on it, both sorted.
+type MetricDimension struct {
+	Name   string
+	Values []string
+}
+
+// MetricDimensions returns the label axes of a metric — every label its series carry, each with its
+// distinct values, sorted by name. It is the axis list a "group by" / "filter by" picker needs.
+//
+// Two things distinguish it from MetricSeries, which answers the raw per-series attribute sets:
+//
+//   - It is kind-agnostic. PromQL cannot select a cumulative histogram bare (its buckets are reachable
+//     only through histogram_quantile), so a caller cannot discover a histogram's labels by evaluating
+//     a selector the way it can for a gauge or a sum; this answers for a histogram exactly as for a
+//     gauge.
+//   - It reports the promoted service column as the "service" label — the name PromQL evaluation gives
+//     it — whereas MetricSeries deliberately leaves the resource axis out.
+//
+// Only string-valued attributes become labels, since that is what a PromQL label set can match on.
+// Requires imbh 0.7.0.
+func (db *DB) MetricDimensions(ctx context.Context, metric string) ([]MetricDimension, error) {
+	b, err := json.Marshal(struct {
+		Metric string `json:"metric"`
+	}{Metric: metric})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.openStream(ctx, opMetricDimensions, b)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// The wire is flat (label, value) pairs already sorted by label, so equal labels arrive in one
+	// run and regrouping is a scan. Appending to the tail entry rather than keying a map also keeps
+	// the upstream ordering, which a picker renders directly.
+	var out []MetricDimension
+	for {
+		rec, ok, err := rows.Next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		cols := columnsByName(rec)
+		labels, values := cols["label"], cols["value"]
+		n := int(rec.NumRows())
+		for i := 0; i < n; i++ {
+			name := stringAt(labels, i)
+			if len(out) == 0 || out[len(out)-1].Name != name {
+				out = append(out, MetricDimension{Name: name})
+			}
+			d := &out[len(out)-1]
+			d.Values = append(d.Values, stringAt(values, i))
+		}
+		rec.Release()
+	}
+	return out, nil
 }
 
 // Exemplar is one OTLP exemplar surfaced from a metric point — the trace link for metric→trace

@@ -1024,3 +1024,178 @@ while building `observed_time_test.go` and are not obvious from the Go surface.
   `int64At` returns 0 for a nil column, so a LogQL projection without `observed_time` decodes as the
   same 0 an absent OTLP `observed_time` produces. Worth keeping in mind if a future field needs to
   *distinguish* "column absent" from "value NULL" — the current readers deliberately collapse both.
+
+## 2026-08-09 — v0.7.0 prep: the imbh 0.7.0 re-pin, `MetricDimensions`, and closing the pre-tag version hole
+
+**Why this release has content at all.** `main` was byte-identical to the `v0.6.0` tag — zero commits
+since — so "prepare v0.7.0" could have meant a version bump over an unchanged tree. It does not, for
+the reason every previous release here followed a `deps: re-pin imbh X` PR: the binding's release
+number tracks what it can express, and imbh had moved three releases ahead (`0.6.1`, `0.6.2`, `0.7.0`,
+published 2026-08-09). The bump-only reading was raised and declined explicitly rather than assumed.
+
+**The re-pin.** `imbh` / `imbh-core` / `imbh-lgtm` 0.6.0 → 0.7.0, in lockstep as always (the
+`imbh-core` instance must unify, else `imbh::Attributes != imbh_core::Attributes` in the glue).
+`cargo update -p imbh -p imbh-core -p imbh-lgtm` moved exactly the eight `imbh*` crates and nothing
+else — no third-party crate shifted, so the DataFusion tree was untouched and the rebuild was cheap.
+0.6.1/0.6.2 in between were the Docker log driver's `IMBH_LISTEN_ADDR=auto` address-family bug and
+its packaging; neither reaches this binding.
+
+**The 0.7.0 change that could have hurt, and why it didn't.** 0.7.0 moved imbh's canonical-JSON codec
+onto `serde_json`, which is a *data-format break*: `Double(1.0)` now encodes as `1.0` where it encoded
+as `1`, and extreme magnitudes take exponent form. This binding calls
+`imbh_core::canonical_json_object` at three sites in `rust/src/lib.rs` — the label strings behind
+`MetricSeries`, `VolumeBucket.Labels`, and the series/instant paths — so it is directly on the changed
+path. It is a non-event here for a reason worth stating rather than discovering later: those pairs come
+from a *label set*, and only string-valued attributes ever become labels upstream, so the encoder's
+float branch is unreachable from them. The full `-race` suite passing unchanged is consistent with
+that, not a coincidence to be relied on — a future surface that renders arbitrary `AnyValue` maps
+(exemplar attributes are already Utf8 passthrough, so not that one) would sit on the changed branch.
+
+**`MetricDimensions` — the 0.7.0 surface worth taking.** `OP_METRIC_DIMENSIONS = 34` →
+`(*DB).MetricDimensions(ctx, metric) []MetricDimension{Name, Values}`, over
+`Db::metrics().dimensions(metric)`. It is not a nicer `MetricSeries`; the two answer different
+questions, and the difference is the point:
+
+- It is **kind-agnostic**. PromQL cannot select a cumulative histogram bare — the buckets are reachable
+  only through `histogram_quantile(…)` — so a caller building a group-by/filter picker cannot discover
+  a histogram's axes by evaluating a selector, the way it can for a gauge or a sum. This unions the
+  five metric tables by name and answers for a histogram exactly as for a gauge. That is why
+  `TestMetricDimensionsHistogram` exists and is the load-bearing one of the three.
+- It reports the promoted `service` column under the `service` key (the name PromQL evaluation gives
+  it), whereas `MetricSeries` deliberately leaves the resource axis out.
+
+**Wire shape: flat pairs, not a nested list.** imbh answers `Vec<(String, Vec<String>)>`; the batch is
+two Utf8 columns `label`/`value`, one row per pair, and Go regroups by scanning runs of equal `label`.
+Flattening is lossless *here specifically* because upstream only ever creates a key from a value it
+observed, so a key with an empty value list cannot occur — worth checking again if that ever changes,
+since the flat form has no way to say "this axis exists with no values". Regrouping by run rather than
+by map also preserves upstream's sort, which a picker renders directly; the test asserts the sort and
+the no-duplicate-name property precisely because the decoder depends on them.
+
+**Closing the pre-tag version hole (TODO item, filed after `v0.5.0` died).** The known defect:
+`release.yml`'s `Resolve version` step compares the pushed tag against `internal/release.Version`, but
+can only fire *after* the push, which is already the point of no return — `proxy.golang.org` caches the
+tag → commit mapping immutably whether or not the release succeeded. The TODO proposed a PR-side check.
+**A PR-side check alone would not have caught `v0.5.0`, and noticing that changed the fix.** That tree
+was perfectly self-consistent when it merged: constant `v0.3.0`, newest tag `v0.3.0`, nothing to flag.
+The disagreement was introduced later and outside the tree entirely — by a human typing
+`git tag v0.5.0` against it. No check *of the tree* can see that, because the wrong value never entered
+the tree. So the fix is two guards on two different failure modes:
+
+- `scripts/check-version.sh` (`make check-version`, run by `ci.yml`'s cheap no-Rust `lint` job on every
+  push and PR, and by `make release`): the constant is semver; every version reference in
+  `internal/release/release.go` and `cmd/imbhgo-fetch/main.go` and every `@vX.Y.Z` module-path pin in
+  `README.md` agrees with it; and it is not *behind* the newest release tag. This catches the
+  half-applied bump — the drift the previous two journal entries both had to chase by hand.
+- `scripts/tag-release.sh` (`make tag`): takes **no version argument**. It reads the tag name from the
+  constant, and additionally requires a clean tree, `main`, `HEAD == origin/main`, and that the tag
+  exist neither locally nor on `origin`. A human who cannot type the version cannot mistype it. This is
+  the guard that actually closes `v0.5.0`'s failure mode. Pushing stays a separate manual command —
+  publication should remain a deliberate act.
+
+Two implementation notes. The consistency scan compares on the `vX.Y.Z` **core**, because a version is
+not the rightmost thing on these lines: `release.go` documents asset names like
+`libimbhgo-v0.7.0-linux-amd64.a.zst`, whose `-linux-amd64` is indistinguishable from a semver
+prerelease suffix to a regex — the first draft rejected the tree over its own doc comments. Each file
+must also contain the exact version verbatim, so a bump that moved the cores but dropped a suffix still
+fails. And the not-behind check treats *equality* as normal: `main` sits at the last release until the
+next bump, so only strictly-behind is an error. `ci.yml`'s lint job needed `fetch-depth: 0` — a shallow
+checkout carries no tags to compare against.
+
+Both scripts were validated against a fixture repo under `.agents-workspace/tmp` rather than by
+inspection: the `v0.5.0` death state (constant behind the tag), a half-applied bump with stale README
+pins, stale doc examples in `release.go`, and the correct-bump case, plus `tag-release.sh` refusing a
+dirty tree and refusing to re-create the existing `v0.6.0` tag. All four rejections and both refusals
+fired; no tag was created.
+
+**The bump.** `make release VERSION=v0.7.0` — `bump-version.sh` swept the three files (4 lines each),
+`check-version.sh` then passed against the newest tag `v0.6.0`. `make release` now runs the version
+check between the sweep and the build, so a bad sweep fails before the expensive part.
+
+**Gate.** Full standard gate green on linux/amd64 with imbh 0.7.0: `cargo build --release`,
+`cargo clippy --release -- -D warnings`, `cargo test` (no `#[test]` in `rust/`, as documented),
+`gofmt -l` clean, `go build`, `go vet`, `go test -tags sable_extern_lib -race -count=1 ./...` (70 root
+tests including the three leak / UAF gates, plus 13 in `cmd/imbhgo-fetch`), and the quickstart example.
+Nothing in the existing suite moved.
+
+**Docs swept for pin drift**, following the standing lesson from the two previous release entries —
+grep the version rather than editing the block you remember. `grep -rn "0\.6\.0"` over
+`*.go`/`*.md`/`*.toml`/`*.yml` separated the five *pin statements* that must move (`ARCHITECTURE.md`
+×2, `.agents/docs/OVERVIEW.md`, `AGENTS.md`, `.agents/docs/PLAN.md` ×4) from the *historical*
+references that must not (`admin.go`, three tests, and the README rows that say which imbh version
+introduced a capability). `README.md`'s stale "46 tests" claim was corrected to the measured 70.
+
+**Not committed or tagged.** The tree is prepared and green; committing, the release PR, and the tag
+push remain the maintainer's, per the repo protocol.
+
+## 2026-08-09 — the v0.7.0 PR's Windows failure was not the re-pin, and the thing under it was `Close()`
+
+**The symptom.** `gate windows/amd64` failed on PR #12 (run 31300998292) at `go test -race`; every
+other leg was green. The test itself passed all of its assertions in 0.42s. What failed was Go's
+teardown:
+
+```
+--- FAIL: TestFlushPolicySealsOnItsOwnClock (0.42s)
+    testing.go:1464: TempDir RemoveAll cleanup: unlinkat C:\...\001: The directory is not empty.
+```
+
+**Ruling out the re-pin first, because that is what the PR changed.** `crates/imbh-storage` — the WAL
+/ segment / flush path — has *zero* changes between imbh v0.6.0 and v0.7.0, and the diff to
+`crates/imbh/src/lib.rs` is entirely inside `mod tests` (two new test functions). The only production
+code in the 0.6.0 → 0.7.0 window that reaches this binding is `imbh-core`'s canonical JSON and
+`metrics.rs`'s new `dimensions`. Re-running the identical commit went green, confirming a race rather
+than a regression. Worth keeping as a method: on a red CI leg, diff the *upstream* over the version
+window before theorising, since "the thing I changed" is the cheapest hypothesis to falsify.
+
+**What was actually wrong, and it long predates this PR.** `imbhgo_close(id)` was
+`DBS.lock().unwrap().remove(&id)` and nothing more. That is not a close. `imbh::Db` has **no `Drop`
+impl**, so dropping the last `Arc` runs none of what `Db::close()` exists to do: drain the
+async-ingest worker, **join the background maintenance thread**, `seal()` a final time, and
+`commit_pending()`. Two consequences, only one of which anyone could see:
+
+- `Close()` on a durable database gave no guarantee the buffer had been sealed. Nothing was lost — the
+  WAL replays at the next open — but the on-disk shape after a *clean* shutdown was whatever the last
+  scheduled seal happened to leave.
+- `Close()` returned while imbh's maintenance thread was still running. That thread holds the files it
+  is mid-seal on, and on Windows an open handle blocks `unlink`, so a test removing its temp directory
+  immediately after `Close()` loses the race. On Linux unlinking an open file is legal, so the same
+  bug has no symptom — which is exactly why it survived this long, and a reminder that the Windows leg
+  earns its 150-minute timeout by observing things the Linux legs *cannot*.
+
+`TestFlushPolicySealsOnItsOwnClock` is the test that exposes it because it is the one running a
+`tick=10ms` scheduler: the window in which the worker is mid-tick at `Close()` is widest there.
+
+**The fix.** `imbhgo_close` now takes the handle out of the registry (releasing the map lock before
+the slow part, so a seal cannot block every other op's `lookup_db`) and then runs
+`db.blocking().close()`. Three things make blocking there correct rather than merely convenient:
+`Db::blocking()` documents "do not call from inside an async runtime", and Go calls `imbhgo_close`
+**straight through cgo** rather than from a sable handler, so we are on a Go-owned thread with no
+ambient runtime; the join `close()` performs is of an *OS thread*, because `Maintenance::Background` is
+the only variant this binding ever builds (`Maintenance::Runtime`, the `MaintHandle::Task` case, stays
+deliberately unsupported), so there is no task to await on the runtime we are blocking; and `close()`
+is idempotent, so a double `Close()` is safe — the second call finds no registry entry anyway.
+
+The `Result` is dropped, because Go's `Close()` returns nothing. A failed final seal leaves the rows
+in the WAL for the next open, the same state a crash would leave, which is how imbh itself treats a
+`commit_pending` failure at close. Changing that means changing the Go signature; filed in `TODO.md`.
+
+**Testing something whose symptom is invisible on the platform you develop on.** Neither property —
+a joined thread, a released handle — is observable from Go, and the *failure* is only observable on
+Windows. So `close_shutdown_test.go` asserts the one consequence that is portable and that only a real
+close produces: with `Flush: "manual"` every automatic trigger is off, so if a reopen finds the rows
+in **segments** rather than the buffer, `Close()` must have sealed them. `MaintenanceBackgroundNs` is
+set to an hour — long enough that it cannot be what sealed, while still giving `close()` a thread to
+join, so the join path is exercised rather than the trivial no-worker case. The gate was verified by
+reverting the Rust change and rebuilding: it fails with `buffered=3 sealed=0` against the old
+behaviour and passes with the fix. A regression test that has never been seen to fail is a guess.
+
+**A risk that did not materialise.** `close()` now blocks on a final `seal()`, which takes the storage
+write lock — so the worry was a deadlock against the leak gates, where `TestNoLeak` closes a cursor
+without draining and then immediately closes the DB 150 times. It is fine: `rows.Close()` drops the
+receiver, the handler's `tx.send` fails, and it breaks and drops its `Arc` before `close()` needs the
+lock. Full suite green under `-race`, root package 5.1s → 6.8s for the 150 extra real closes.
+
+**Gate.** `cargo build --release`, `cargo clippy --release -- -D warnings`, `gofmt -l` clean,
+`go build`, `go vet`, `go test -tags sable_extern_lib -race -count=1 ./...` (72 root tests now,
+including the three leak / UAF gates and the two new close gates), the quickstart example, and
+`scripts/check-version.sh`.

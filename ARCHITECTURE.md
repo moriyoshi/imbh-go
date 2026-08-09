@@ -31,7 +31,7 @@ CGO_LDFLAGS links ONE combined static archive:
 
 rust crate `imbhgo` (crate-type = ["staticlib"])   → rust/target/release/libimbhgo.a
    ├── depends on  sable  (rlib, git-pinned)   → runtime + registry + all sable_* C symbols
-   ├── depends on  imbh   (crates.io 0.6.0; features: cdata, proto, search, serde)
+   ├── depends on  imbh   (crates.io 0.7.0; features: cdata, proto, search, serde)
    └── imbhgo lib.rs: register_stream(OP_SQL, …) + FFI batch export + free shims
 ```
 
@@ -39,7 +39,7 @@ rust crate `imbhgo` (crate-type = ["staticlib"])   → rust/target/release/libim
 
 **Toolchain pin.** `go.mod` pins `toolchain go1.26.4` to match sable. The fused runtime reaches Go's internal ABI via `//go:linkname`, and sable certifies its support matrix per `(Go version × arch)`; the binding inherits that matrix. The Go build and tests link `libimbhgo.a`, so it must be built first after any Rust change (`make rust`; `make test` does both).
 
-**Dependency sourcing.** Both upstreams are external deps, not path deps, so this binding is buildable without local checkouts. **imbh** comes from crates.io: `imbh`, `imbh-core`, and `imbh-lgtm` are pinned in lockstep at `0.6.0` (the shared version matters — `imbh-core` must resolve to the same instance as imbh's own transitive `imbh-core`, else `imbh::Attributes != imbh_core::Attributes` in the glue). **sable** is not published; it is a git dep pinned to a **`main`** commit — Rust `sable = { git = "https://github.com/moriyoshi/sable", rev = "0c6fe56" }` (cargo finds the crate in the repo's `rust/` subdir; sable has no tags, so a `main` SHA is the most durable pin available), and Go a **direct** `require github.com/moriyoshi/sable <pseudo-version>` with **no** `replace` (a `replace` applies only to the main module and is ignored for downstream consumers, so the direct require is what makes imbh-go importable). Local checkouts at `../imbh` / `../sable` remain the co-development path; re-pin the deps when upstream changes land there.
+**Dependency sourcing.** Both upstreams are external deps, not path deps, so this binding is buildable without local checkouts. **imbh** comes from crates.io: `imbh`, `imbh-core`, and `imbh-lgtm` are pinned in lockstep at `0.7.0` (the shared version matters — `imbh-core` must resolve to the same instance as imbh's own transitive `imbh-core`, else `imbh::Attributes != imbh_core::Attributes` in the glue). **sable** is not published; it is a git dep pinned to a **`main`** commit — Rust `sable = { git = "https://github.com/moriyoshi/sable", rev = "0c6fe56" }` (cargo finds the crate in the repo's `rust/` subdir; sable has no tags, so a `main` SHA is the most durable pin available), and Go a **direct** `require github.com/moriyoshi/sable <pseudo-version>` with **no** `replace` (a `replace` applies only to the main module and is ignored for downstream consumers, so the direct require is what makes imbh-go importable). Local checkouts at `../imbh` / `../sable` remain the co-development path; re-pin the deps when upstream changes land there.
 
 ## 4. The data path
 
@@ -104,6 +104,7 @@ Op ids are `uint32` constants shared between the Go package and the `imbhgo` cra
 | `OP_STATS` (23) .. `OP_EXPORT` (30) | byte `Call` | `[db id][JSON args]` | admin ops (`Stats`/`Maintain`/`Compact`/`Snapshot`/`Segments`/`SegmentFiles`/`DurableThrough`/`Export`): JSON `*Wire` reply, or raw Arrow-IPC bytes for export | **implemented** |
 | `OP_LOG_PAGE_META` (32) | byte `Call` | `[8-byte query id]` | the page's `{next cursor, QueryStats}` (known only post-drain); mirrors `OP_QUERY_ERROR` | **implemented** |
 | `OP_LOG_COUNT` (33) | byte `Call` | `[8-byte db id][JSON log-query]` | 8-byte LE `count(*)` over the filter; uses `sable.CallCtx` (cancellable) | **implemented** |
+| `OP_METRIC_DIMENSIONS` (34) | stream | `[db id][query id][JSON {metric}]` | a metric's label axes as Arrow `label`\|`value` pairs, sorted, regrouped Go-side into `[]MetricDimension` (imbh 0.7.0) | **implemented** |
 
 The `OP_SQL` request carries an extra Go-generated **query id** after the db id — `[8-byte db id][8-byte query id][UTF-8 SQL]` — because the S-3 stream wire has no error channel (a 0 handle only means "no batch"). On a terminal query error the Rust handler stores the message keyed by that id; Go fetches it via `OP_QUERY_ERROR` when the stream ends and returns it from `Rows.Err()`. Context cancellation uses sable's `NextCtx` (a per-pull `sable_call_cancel`), so a parked `Next` is interrupted race-free and `Rows.Err()` reports `context.Canceled`.
 
@@ -111,7 +112,7 @@ This **query-id-keyed byte-`Call` side-channel generalizes**: any scalar a strea
 
 Reads run through `register_stream`: the handler runs the IMBH stream and `tx.send(export_batch(b))`s each batch; a send error means Go dropped the receiver (closed the cursor), which breaks the loop and drops the IMBH stream, releasing its pinned snapshot. Ingest stays on the copying byte `Call` because OTLP bytes are decoded to Arrow immediately, so zero-copy-in buys nothing.
 
-The `imbhgo` crate owns a `HashMap<u64, Arc<imbh::Db>>` keyed by an opaque id; `imbhgo_open` / `imbhgo_open_memory` insert and return an id, `imbhgo_close` removes it. Every request is prefixed with the 8-byte db id so the stateless stream handler can recover its `Db`. Opening is a synchronous cgo call, not a sable await.
+The `imbhgo` crate owns a `HashMap<u64, Arc<imbh::Db>>` keyed by an opaque id; `imbhgo_open` / `imbhgo_open_memory` insert and return an id, `imbhgo_close` removes it **and then runs `Db::close()`** on the handle it took out. The close is not incidental: `imbh::Db` has no `Drop` impl, so dropping the last `Arc` would skip the async-ingest drain, the join of the background maintenance thread, the final `seal()`, and `commit_pending()`. It runs on the owned current-thread runtime `Db::blocking()` supplies, which is legal precisely because Go calls `imbhgo_close` straight through cgo rather than from inside a sable handler. Its `Result` is dropped, since Go's `Close()` returns nothing — a failed final seal leaves the rows in the WAL for the next open to replay. Every request is prefixed with the 8-byte db id so the stateless stream handler can recover its `Db`. Opening is a synchronous cgo call, not a sable await.
 
 **Init ordering.** `imbhgo_init()` must `register_stream` **before** sable builds its runtime. It is idempotent (guarded by a `Once`) and called from the Go package's `init()` immediately before `sable.Init()`. Registration is explicit rather than `#[ctor]`-based, for deterministic ordering with no extra dependency.
 
@@ -125,7 +126,7 @@ uint64_t imbhgo_open_memory(void);                       // open in-memory Db �
 uint64_t imbhgo_open(const uint8_t *path, size_t len);   // open on-disk Db → id (0 = error)
 uint64_t imbhgo_open_read_only(const uint8_t *path, size_t len);  // reader Db (no writer lock) → id
 uint64_t imbhgo_open_opts(const uint8_t *json, size_t len);       // DbBuilder options (JSON) → id
-void     imbhgo_close(uint64_t id);                      // drop a Db handle
+void     imbhgo_close(uint64_t id);                      // clean-close + drop a Db handle
 void     imbhgo_shell_free(uint64_t ptr);                // taken-path free (see §6)
 int64_t  imbhgo_live_batches(void);                      // leak gate: live FfiBatch shells (0 quiesced)
 uint64_t imbhgo_live_dbs(void);                          // leak gate: open Db handles
@@ -171,7 +172,7 @@ Both upstreams are complete and verified: IMBH (`cdata`, `collect_with_schema`, 
 | `results.go` | Go-side Arrow→struct decoders: `QueryLogsTyped → []LogEntry`, `QueryMetricsTyped → Matrix`, `QuerySpanMetricsTyped → []SpanMetricPoint`, plus encoding-tolerant `stringAt`/`int64At`/`float64At`/`bytesAt` readers (Dictionary/Timestamp/FixedSizeBinary; strings copied out). |
 | `lgtm.go` | Go package: LGTM query languages `DB.QueryPromQL`/`QueryLogQL`/`QueryTraceQL` (raw Arrow) + `…Series`/`…Matches` decoders (`[]Series` / `[]TraceMatch`); plus `DB.GetTrace`/`GetTraceSpans` (one trace's spans as Arrow → `[]Span`), which composes with TraceQL matches. |
 | `logpage.go` | Go package: `DB.QueryLogPage → *LogPage{Entries, Next, Stats}` (zero-copy rows + the `OP_LOG_PAGE_META` scalar side-channel); opaque `Cursor`, `QueryStats`. |
-| `discovery.go` | Go package: `AttrNames`/`AttrValues`, `MetricCatalog`/`MetricSeries`/`MetricExemplars`, `LogVolume`/`LogVolumeBy` (flat `Vec<T>` → one Arrow batch → typed decode). |
+| `discovery.go` | Go package: `AttrNames`/`AttrValues`, `MetricCatalog`/`MetricSeries`/`MetricDimensions`/`MetricExemplars`, `LogVolume`/`LogVolumeBy` (flat `Vec<T>` → one Arrow batch → typed decode). |
 | `traces_search.go` | Go package: `DB.SearchTraces(TraceQuery) → []TraceSummary`, plus `metrics().instant` / raw metric points helpers. |
 | `admin.go` | Go package: `OpenReadOnly`, `OpenWith(DbOptions)` (the `imbhgo_open_read_only`/`imbhgo_open_opts` FFI). |
 | `ops.go` | Go package: the admin ops passthrough (`Stats`/`Maintain`/`Compact`/`Snapshot`/`Segments`/`SegmentFiles`/`DurableThrough`/`Export`+`ExportRecords`) over byte `Call` ops 23–30. |
