@@ -136,8 +136,33 @@ func takeStoredError(id uint64) (string, error) {
 	return string(resp), nil
 }
 
-// Close drops the database handle.
-func (db *DB) Close() { C.imbhgo_close(C.uint64_t(db.id)) }
+// Close shuts the database down and releases the handle. It performs IMBH's clean shutdown — drain
+// the async-ingest worker, join the background maintenance thread, a final seal() and
+// commit_pending() — and returns the error that shutdown reported, if any.
+//
+// The handle is released whether or not the shutdown succeeded, so Close is not retryable and a
+// second call is a no-op returning nil. An error here is a reporting signal, not data loss: rows the
+// final seal could not write stay in the WAL for the next Open to replay, the same state a crash
+// would have left. It does mean the on-disk state is not the tidy post-shutdown one, so a caller
+// that cares (a supervisor deciding whether the process exited cleanly, a test asserting durability)
+// should check it. `defer db.Close()` remains valid where you do not.
+func (db *DB) Close() error {
+	errID := queryCtr.Add(1)
+	if C.imbhgo_close(C.uint64_t(db.id), C.uint64_t(errID)) != 0 {
+		return nil
+	}
+	return closeFailure(errID)
+}
+
+// closeFailure turns a 0 return from imbhgo_close into an error carrying the cause the Rust side
+// stashed under errID — the same out-of-band slot the open path uses, for the same reason (a direct
+// C call has only a u64 return).
+func closeFailure(errID uint64) error {
+	if cause, err := takeStoredError(errID); err == nil && cause != "" {
+		return errors.New("imbhgo: close database: " + cause)
+	}
+	return errors.New("imbhgo: close database failed")
+}
 
 // Query runs a SQL statement and returns a lazily-streamed, zero-copy result set. The query executes
 // batch-by-batch on IMBH's engine (fused onto Go's scheduler via sable); each Rows.Next pulls one

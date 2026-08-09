@@ -35,7 +35,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer db.Close()
+	// Close returns the error IMBH's shutdown reported (a failed final seal, say). In-memory here, so
+	// there is nothing to seal — but a durable host should check it, hence the closure rather than the
+	// bare `defer db.Close()` that also compiles.
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Print(err)
+		}
+	}()
 
 	// --- Ingest --------------------------------------------------------------------------------
 	base := time.Now().UnixNano()
