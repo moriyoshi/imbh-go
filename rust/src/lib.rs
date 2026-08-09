@@ -127,6 +127,39 @@ const OP_LOG_COUNT: u32 = 33;
 /// it complements rather than replaces [`OP_METRIC_SERIES`]'s raw per-series attribute sets.
 const OP_METRIC_DIMENSIONS: u32 = 34;
 
+/// imbh 0.8.0's admin additions, all byte ops on the `[8-byte db id][JSON args]` shape above.
+///
+/// `OP_COMPACT_BOUNDED` (`{"max_partitions"}`) is [`OP_COMPACT`] with a bound on the partitions one
+/// pass rewrites — the incremental form of an operation whose cost follows the corpus rather than the
+/// request. `OP_COMMIT_PENDING` is the embedded half of out-of-process housekeeping: validate and
+/// apply the segment-rewrite records an external preparer left behind (one manifest delta; the
+/// rewriting already happened elsewhere).
+///
+/// `OP_PROMOTE` / `OP_SET_PROMOTE` (`{"keys"}`) and `OP_RETENTION` read and write what became
+/// **durable database state** in 0.8.0. Both answer what the *database* carries rather than what this
+/// handle's builder asked for, which is the point of the change: two handles on one directory can no
+/// longer disagree about the column layout of the same segments, or about when data is deleted. Both
+/// setters/readers return the set now in effect, so a caller never has to re-read to find out.
+const OP_COMPACT_BOUNDED: u32 = 35;
+const OP_COMMIT_PENDING: u32 = 36;
+const OP_PROMOTE: u32 = 37;
+const OP_SET_PROMOTE: u32 = 38;
+const OP_RETENTION: u32 = 39;
+
+/// Attribute cardinality / per-segment selectivity (`Db::attribute_stats`, imbh 0.8.0 behind its
+/// off-by-default `attrstats` feature) — the measurement behind a `promote` list, and so the
+/// measure half of the loop [`OP_SET_PROMOTE`] closes.
+///
+/// Unlike every other op here, the reply is **upstream's own serde JSON** for
+/// `imbh_attrstats::Report` rather than a wire struct mirrored field-by-field. Mirroring buys
+/// compile-time breakage when a field moves, which is why the others do it; it is the wrong trade for
+/// this one. The report is ~40 fields across five nested types whose whole purpose is to be read as
+/// data by something that did not derive it — upstream ships the derives for exactly that reason
+/// (`imbh-attrstats/serde`, which imbh's `serde` feature forwards) and sends the same bytes over its
+/// own head API. `TestAttributeStats` asserts the fields Go actually reads are populated, so a rename
+/// upstream fails a test rather than silently decoding to a zero value.
+const OP_ATTRIBUTE_STATS: u32 = 40;
+
 /// The `OP_SQL` request carries a Go-generated query id after the Db id so a terminal query error can
 /// be reported back out-of-band: `[8-byte db id][8-byte query id][UTF-8 SQL]`.
 static QUERY_ERRORS: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> =
@@ -408,6 +441,11 @@ struct MaintenanceReportWire {
     sealed: bool,
     segments_dropped: u64,
     bytes_freed: u64,
+    // imbh 0.8.0: a pass now commits pending housekeeping records (see `OP_COMMIT_PENDING`) before
+    // retention, so it reports what it took from the preparer as well as what it dropped.
+    pending_applied: u64,
+    pending_discarded: u64,
+    pending_segments_replaced: u64,
 }
 
 async fn maintain_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
@@ -418,22 +456,136 @@ async fn maintain_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
         sealed: r.sealed,
         segments_dropped: r.segments_dropped,
         bytes_freed: r.bytes_freed,
+        pending_applied: r.pending_applied,
+        pending_discarded: r.pending_discarded,
+        pending_segments_replaced: r.pending_segments_replaced,
     })
 }
 
 #[derive(serde::Serialize)]
 struct CompactionReportWire {
     segments_merged: u64,
+    // imbh 0.8.0: segments rewritten 1 -> 1 because their schema lagged the live promote set.
+    // Counted apart from a merge so `segments_merged` stays literally true.
+    segments_converged: u64,
     segments_created: u64,
+}
+
+fn compaction_report_wire(r: &imbh::CompactionReport) -> CompactionReportWire {
+    CompactionReportWire {
+        segments_merged: r.segments_merged,
+        segments_converged: r.segments_converged,
+        segments_created: r.segments_created,
+    }
 }
 
 async fn compact_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
     let (id, _) = split_req(&req).ok_or_else(|| b"imbhgo: short request".to_vec())?;
     let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
     let r = db.compact().await.map_err(|e| e.to_string().into_bytes())?;
-    json_payload(&CompactionReportWire {
-        segments_merged: r.segments_merged,
-        segments_created: r.segments_created,
+    json_payload(&compaction_report_wire(&r))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CompactBoundedArgs {
+    #[serde(default)]
+    max_partitions: u64,
+}
+
+/// `Db::compact_bounded` — [`compact_handler`] stopping after `max_partitions` partitions have been
+/// rewritten. A pass costs the *corpus*, not the request, so a bound is what makes compaction
+/// incremental on a database with hundreds of day-partitions. Partitions past the bound are
+/// untouched rather than half-done, so there is nothing to resume: call it again.
+async fn compact_bounded_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
+    let (id, args): (u64, CompactBoundedArgs) = split_json_req(&req)?;
+    if args.max_partitions == 0 {
+        return Err(b"imbhgo: compact_bounded requires max_partitions > 0".to_vec());
+    }
+    let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+    let r = db
+        .compact_bounded(args.max_partitions as usize)
+        .await
+        .map_err(|e| e.to_string().into_bytes())?;
+    json_payload(&compaction_report_wire(&r))
+}
+
+#[derive(serde::Serialize)]
+struct PendingReportWire {
+    applied: u64,
+    discarded: u64,
+    segments_replaced: u64,
+}
+
+/// `Db::commit_pending` — the embedded half of imbh 0.8.0's out-of-process housekeeping: validate the
+/// segment-rewrite records an external `imbh-housekeeper` prepared, swap them into the manifest, and
+/// unlink what they replaced. Writer-only. The expensive half (reading and rewriting the segments)
+/// happened in the other process; this is one manifest delta.
+async fn commit_pending_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
+    let (id, _) = split_req(&req).ok_or_else(|| b"imbhgo: short request".to_vec())?;
+    let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+    let r = db
+        .commit_pending()
+        .await
+        .map_err(|e| e.to_string().into_bytes())?;
+    json_payload(&PendingReportWire {
+        applied: r.applied,
+        discarded: r.discarded,
+        segments_replaced: r.segments_replaced,
+    })
+}
+
+/// `Db::promote()` — the promoted attribute keys the *database* carries, which since imbh 0.8.0 is
+/// durable state in `db.info` rather than whatever this handle's builder asked for.
+async fn promote_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
+    let (id, _) = split_req(&req).ok_or_else(|| b"imbhgo: short request".to_vec())?;
+    let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+    let keys: Vec<String> = db.promote().keys().to_vec();
+    json_payload(&keys)
+}
+
+#[derive(serde::Deserialize, Default)]
+struct SetPromoteArgs {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+/// `Db::set_promote` — change the promoted key set on a live database. Writer-only, and it seals
+/// first: batches are encoded at ingest against the set in effect then, so a buffer holding batches
+/// from both sides of the change cannot be concatenated. Existing segments are not rewritten (the
+/// query layer reads a promoted key out of the JSON blob on the rows whose segment lacks the column),
+/// so history stays queryable across a change in either direction; `compact` converges them.
+///
+/// An empty `keys` list demotes everything, which is a legitimate request rather than a no-op — it is
+/// the reason the Go side sends the whole set rather than a delta.
+async fn set_promote_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
+    let (id, args): (u64, SetPromoteArgs) = split_json_req(&req)?;
+    let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+    db.set_promote(imbh::Promote::new(args.keys))
+        .await
+        .map_err(|e| e.to_string().into_bytes())?;
+    let keys: Vec<String> = db.promote().keys().to_vec();
+    json_payload(&keys)
+}
+
+#[derive(serde::Serialize)]
+struct RetentionWire {
+    max_age_ns: Option<u64>,
+    max_disk_bytes: Option<u64>,
+}
+
+/// `Db::retention()` — the retention policy in effect, likewise durable state since imbh 0.8.0. Both
+/// bounds are optional and independent: `null`/`null` is "keep everything".
+async fn retention_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
+    let (id, _) = split_req(&req).ok_or_else(|| b"imbhgo: short request".to_vec())?;
+    let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+    let r = db.retention();
+    json_payload(&RetentionWire {
+        // Saturating rather than `as`: a policy is a duration a host typed, so an overflow here would
+        // be a wrong number reported as a right one.
+        max_age_ns: r
+            .max_age()
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
+        max_disk_bytes: r.disk_budget(),
     })
 }
 
@@ -500,12 +652,132 @@ async fn segment_files_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
     let table = table_from_str(&args.table)
         .ok_or_else(|| format!("imbhgo: unknown table {:?}", args.table).into_bytes())?;
     let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+    // Fallible since imbh 0.8.0: a read-only handle keeps no live segment lists, so this now reads a
+    // fresh on-disk snapshot and must be able to report an I/O failure. It used to return the empty
+    // in-RAM list on a reader — indistinguishable from "this table has no segments".
     let files: Vec<String> = db
         .segment_files(table)
+        .map_err(|e| e.to_string().into_bytes())?
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     json_payload(&files)
+}
+
+#[derive(serde::Deserialize, Default)]
+struct AttrStatsArgs {
+    /// `"attributes"` / `"resource"` / `"scope"`; empty keeps imbh's default (all three).
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    start: i64,
+    #[serde(default)]
+    end: i64,
+    /// Comma-separated duration ladder in upstream's own spelling (`"1m,1h,24h"`), `"none"` to
+    /// disable it, empty to keep imbh's default. Reusing `Options::with_window_spec` rather than
+    /// inventing a list wire keeps one parser and one error message for a malformed rung.
+    #[serde(default)]
+    windows: String,
+    #[serde(default)]
+    max_keys: u64,
+    #[serde(default)]
+    max_values: u64,
+    #[serde(default)]
+    batch_size: u64,
+}
+
+/// `Db::attribute_stats` — see [`OP_ATTRIBUTE_STATS`] for why this one op answers with upstream's
+/// serde JSON instead of a mirrored wire struct.
+///
+/// Works on readers and writers alike: it takes no lock, opens each sealed segment read-only with
+/// just its attribute columns projected, and writes nothing. It is a full scan of those columns
+/// though, so the `start`/`end` window is part of bounding the work. An in-memory database is
+/// refused by imbh rather than answered empty — no segment exists to be selective within, which is
+/// a different answer from "no attributes".
+async fn attribute_stats_handler(req: Vec<u8>) -> Result<Payload, Vec<u8>> {
+    let (id, args): (u64, AttrStatsArgs) = split_json_req(&req)?;
+    let db = lookup_db(id).ok_or_else(|| b"imbhgo: unknown db handle".to_vec())?;
+
+    let mut opts = imbh_attrstats::Options::default();
+    if !args.scopes.is_empty() {
+        opts.scopes = args
+            .scopes
+            .iter()
+            .map(|s| match s.as_str() {
+                "attributes" => Ok(imbh_attrstats::AttrScope::Attributes),
+                "resource" => Ok(imbh_attrstats::AttrScope::Resource),
+                "scope" => Ok(imbh_attrstats::AttrScope::Scope),
+                other => Err(format!("imbhgo: unknown attribute scope {other:?}").into_bytes()),
+            })
+            .collect::<Result<Vec<_>, Vec<u8>>>()?;
+    }
+    // Both bounds zero ⇒ every segment; otherwise the absolute [start, end] window. Same convention
+    // as `OP_EXPORT`'s range.
+    if args.start != 0 || args.end != 0 {
+        opts.range = Some((args.start, args.end));
+    }
+    if !args.windows.trim().is_empty() {
+        opts = opts
+            .with_window_spec(&args.windows)
+            .map_err(|e| e.to_string().into_bytes())?;
+    }
+    if args.max_keys > 0 {
+        opts.max_keys = args.max_keys as usize;
+    }
+    if args.max_values > 0 {
+        opts.max_values = args.max_values as usize;
+    }
+    if args.batch_size > 0 {
+        opts.batch_size = args.batch_size as usize;
+    }
+
+    let report = db
+        .attribute_stats(&opts)
+        .await
+        .map_err(|e| e.to_string().into_bytes())?;
+    let promotion_candidates = report
+        .promotion_candidates()
+        .iter()
+        .map(|k| PromotionCandidateWire {
+            name: k.name.clone(),
+            rows_string: k.rows_string,
+            est_bytes_per_row: k.est_bytes_per_row,
+            promote: report.promote_verdict(k),
+            index_scale: report.index_scale(&k.name),
+        })
+        .collect();
+    json_payload(&AttrStatsWire {
+        report: &report,
+        promotion_candidates,
+    })
+}
+
+/// The report, plus the verdicts upstream derives from it.
+///
+/// The verdicts are computed by `Report::promote_verdict` / `Report::index_scale` rather than
+/// re-derived here, so the thresholds behind "promote this key" live in exactly one place. Go could
+/// not call them: the report crosses as data, and a threshold copied to the other side of an FFI
+/// boundary is a threshold that drifts.
+#[derive(serde::Serialize)]
+struct AttrStatsWire<'a> {
+    #[serde(flatten)]
+    report: &'a imbh_attrstats::Report,
+    promotion_candidates: Vec<PromotionCandidateWire>,
+}
+
+/// One DB-wide, record-`attributes`-scoped key — exactly the keys a promote list may name — with
+/// both verdicts. Ordered by how many rows a promoted column would actually populate, which is
+/// upstream's own ordering.
+#[derive(serde::Serialize)]
+struct PromotionCandidateWire {
+    name: String,
+    rows_string: u64,
+    est_bytes_per_row: f64,
+    /// `yes` / `yes?` / `marginal` / `costly` / `no` / `-` — see `imbh_attrstats::promote_verdict`.
+    promote: &'static str,
+    /// The widest window width at which a segment index would still prune for this key (`"all"` when
+    /// even the whole scan qualifies), or `null` when no rung does.
+    index_scale: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1842,6 +2114,20 @@ pub extern "C" fn imbhgo_init() {
         sable::register(OP_STATS, |req| async move { stats_handler(req).await });
         sable::register(OP_MAINTAIN, |req| async move { maintain_handler(req).await });
         sable::register(OP_COMPACT, |req| async move { compact_handler(req).await });
+        sable::register(OP_COMPACT_BOUNDED, |req| async move {
+            compact_bounded_handler(req).await
+        });
+        sable::register(OP_COMMIT_PENDING, |req| async move {
+            commit_pending_handler(req).await
+        });
+        sable::register(OP_PROMOTE, |req| async move { promote_handler(req).await });
+        sable::register(OP_SET_PROMOTE, |req| async move {
+            set_promote_handler(req).await
+        });
+        sable::register(OP_RETENTION, |req| async move { retention_handler(req).await });
+        sable::register(OP_ATTRIBUTE_STATS, |req| async move {
+            attribute_stats_handler(req).await
+        });
         sable::register(OP_SNAPSHOT, |req| async move { snapshot_handler(req).await });
         sable::register(OP_SEGMENTS, |req| async move { segments_handler(req).await });
         sable::register(OP_SEGMENT_FILES, |req| async move {
@@ -2004,6 +2290,8 @@ struct DbOptionsWire {
     #[serde(default)]
     max_disk_bytes: u64,
     #[serde(default)]
+    reset_retention: bool,
+    #[serde(default)]
     refresh: String, // "onquery" | "manual" | "ttl"
     #[serde(default)]
     refresh_ttl_ns: i64,
@@ -2015,6 +2303,8 @@ struct DbOptionsWire {
     duplicates: String, // imbh Duplicates spec: "error_on_read" | "last_wins" | "reject[,recent=N]"
     #[serde(default)]
     promote_keys: Vec<String>,
+    #[serde(default)]
+    reset_promote: bool,
 }
 
 /// Build and open a Db from `DbOptionsWire`, applying only the options the caller set.
@@ -2045,7 +2335,14 @@ fn build_db(w: DbOptionsWire) -> imbh::Result<Arc<Db>> {
         }
         _ => {}
     }
-    if w.retention_days > 0 || w.max_disk_bytes > 0 {
+    // Since imbh 0.8.0 the retention policy is durable database state, so *not* calling this setter
+    // inherits the policy the database already carries rather than resetting it to keep-everything.
+    // That is the right reading of an unset option — a second handle on one directory must not
+    // silently disagree about when data is deleted — but it also means an omitted field can no longer
+    // express "clear it", which is what `reset_retention` is for.
+    if w.reset_retention {
+        b = b.retention(imbh::Retention::none());
+    } else if w.retention_days > 0 || w.max_disk_bytes > 0 {
         let mut r = if w.retention_days > 0 {
             imbh::Retention::days(w.retention_days)
         } else {
@@ -2088,7 +2385,14 @@ fn build_db(w: DbOptionsWire) -> imbh::Result<Arc<Db>> {
     if !w.duplicates.trim().is_empty() {
         b = b.duplicates(w.duplicates.parse::<imbh::Duplicates>()?);
     }
-    if !w.promote_keys.is_empty() {
+    // Same shape as `retention` above, and the same 0.8.0 change: the promoted key set is durable
+    // state, so omitting the setter inherits the database's set instead of demoting everything. An
+    // explicitly empty `Promote` still demotes, which is what `reset_promote` sends — and on a
+    // read-only handle imbh ignores both, adopting the durable set, since a reader that disagreed
+    // with the writer about the column layout would be reading the same segments a different way.
+    if w.reset_promote {
+        b = b.promote(imbh::Promote::default());
+    } else if !w.promote_keys.is_empty() {
         b = b.promote(imbh::Promote::new(w.promote_keys.clone()));
     }
     b.open()

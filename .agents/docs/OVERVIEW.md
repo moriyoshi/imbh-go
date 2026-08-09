@@ -14,7 +14,7 @@
 
 One combined `libimbhgo.a` (crate-type `staticlib`) fuses sable's runtime + imbh + the glue + the `imbhgo_*`/`sable_*` C ABI. The Go package is built with `-tags sable_extern_lib` so sable's Go package contributes no `-lsable`; the linker resolves every symbol against `libimbhgo.a`. `make` builds the Rust archive; `make test` builds it and runs `go test -tags sable_extern_lib -race ./...`. `go.mod` pins `toolchain go1.26.4` to match sable (the fused runtime reaches Go's internal ABI via `//go:linkname`).
 
-Dependencies are external, so the binding builds without local checkouts: **imbh** from crates.io with `imbh`/`imbh-core`/`imbh-lgtm` pinned in lockstep at `0.7.0` (the shared version keeps `imbh-core` a single crate instance), and **sable** as a git dep at the `main` commit `0c6fe56` (carrying both the memory-safety fix and the Apple-target port) — Rust via `git`+`rev`, Go via a **direct** `require` (no `replace`, which downstream consumers ignore). Local `../imbh` / `../sable` checkouts remain the co-development path; re-pin when upstream changes land.
+Dependencies are external, so the binding builds without local checkouts: **imbh** from crates.io with `imbh`/`imbh-core`/`imbh-lgtm` pinned in lockstep at `0.8.0` (the shared version keeps `imbh-core` a single crate instance), and **sable** as a git dep at the `main` commit `0c6fe56` (carrying both the memory-safety fix and the Apple-target port) — Rust via `git`+`rev`, Go via a **direct** `require` (no `replace`, which downstream consumers ignore). Local `../imbh` / `../sable` checkouts remain the co-development path; re-pin when upstream changes land.
 
 ## Key design decisions
 
@@ -31,7 +31,7 @@ The binding is functionally complete and hardened. Both upstreams (imbh I-1..I-4
 * **SQL** ... lazy, zero-copy Arrow (`Query(ctx, sql)`), with `Rows.Err()` error surfacing and context cancellation; computed results (`histogram_quantile`, `matches`, `json_get_str`) via IMBH's UDFs.
 * **Typed queries** ... `QueryLogs`/`QueryMetrics`/`QuerySpanMetrics` (raw Arrow) + Go-side decoders (`[]LogEntry` / `Matrix` / `[]SpanMetricPoint`); `LogPage` cursor paging + `QueryStats`; `metrics().instant`, raw metric points, `traces().search`, discovery/catalog (`AttrNames`/`MetricCatalog`/`MetricDimensions`/`…`).
 * **LGTM languages** ... `QueryPromQL`/`QueryLogQL`/`QueryTraceQL` over the same Arrow path (`execute_*_batches`) + `[]Series` / `[]TraceMatch` decoders.
-* **Admin/ops** ... `Stats`/`Compact`/`Maintain`/`Snapshot`/`Segments`/`Export`. The whole query surface is context-first (`Foo(ctx, …)`).
+* **Admin/ops** ... `Stats`/`Compact`/`CompactBounded`/`Maintain`/`CommitPending`/`Snapshot`/`Segments`/`Export`, plus the two settings imbh 0.8.0 made durable database state — `Promoted`/`SetPromoted` and `Retention` — and `AttributeStats`, the cardinality/selectivity measurement a promote list is chosen from. The whole query surface is context-first (`Foo(ctx, …)`).
 
 Correctness is proven two independent ways — an in-process live-batch counter and a Valgrind buffer gate — plus durability-reopen and concurrency-under-load gates (the latter caught and fixed a real sable FFI memory-safety bug, the `545d04f` pin). **Remaining is infra only**: CI, an amd64 run, and re-pinning sable to a durable `main` commit. See `.agents/docs/JOURNAL.md` / `LTM/` for detail and `.agents/docs/TODO.md` for open items.
 

@@ -1254,3 +1254,70 @@ more than before), the quickstart example, and `scripts/check-version.sh`. Docs 
 lifecycle prose, its coverage matrix (a `close` row), and a new **API stability** bullet under
 Limitations recording the break for v0.x consumers. `internal/release.Version` is untouched — tagging
 is a deliberate, separate act.
+
+## 2026-08-09 — v0.8.0 prep: the imbh 0.8.0 re-pin, and the two settings that became database state
+
+Re-pinned `imbh`/`imbh-core`/`imbh-lgtm` `0.7.0 -> 0.8.0` in lockstep (so the `imbh-core` instance
+still unifies) and added `imbh-attrstats 0.8.0` alongside them, with imbh's off-by-default `attrstats`
+feature switched on. The lockfile moved for exactly those nine crates and nothing else — the first
+`cargo update` run swept the whole graph (DataFusion 54.0→54.1, forty-odd third-party bumps) and was
+thrown away in favour of letting `cargo build` do the minimal resolution the manifest edit forces.
+A release diff that also carries an unrelated forty-crate bump is a release whose regressions have two
+possible causes.
+
+**The change with teeth is that the promoted key set and the retention policy became durable database
+state.** Both used to be per-handle configuration; they now live in `db.info` and are read at open, so
+*omitting* `DbBuilder::promote` / `::retention` **inherits** what the database carries instead of
+resetting it to empty / keep-everything. `build_db` already called each setter only when the caller had
+spelled one, so the binding inherited the new reading for free — and that is the right reading of "leave
+it alone", since the failure it ends is silent: a writer opened with `promote(["k"])` and a reader opened
+without it disagreed about the column layout of the very same segments, and a housekeeper process
+applying retention had to invent a policy from its own flags. What the change *costs* is the ability to
+say "clear it": an omitted field can no longer mean empty. Hence `DbOptions.ResetPromote` /
+`ResetRetention`, which send an explicitly empty policy — the only spelling that still demotes. Both are
+new fields rather than a reshaped `DbOptions`, so no existing caller is touched.
+
+**Three glue edits were forced, and one of them was a wrong answer this binding had been returning.**
+`Db::segment_files` became fallible, because it now reads a fresh on-disk snapshot on a read-only
+handle. It used to read the reader's in-RAM segment lists, which `open_read_only` deliberately leaves
+empty — so `(*DB).SegmentFiles` returned `[]` for a fully populated database, and `[]` is
+indistinguishable from "this table has no segments". Nothing errored; a host handing the paths to DuckDB
+just got no data. `TestSegmentFilesOnReader` is the gate. The other two are additive counters:
+`CompactionReport.segments_converged` (a 1→1 rewrite of a segment whose schema lags the promote set,
+counted apart so `segments_merged` stays literally true) and `MaintenanceReport.pending_*` (a
+maintenance pass now commits an external preparer's records before retention).
+
+**Surfaced, in the order they compose.** `AttributeStats` measures — cardinality, sigma, the
+cardinality curve over a window ladder, and both verdicts — `SetPromoted` acts, and `CompactBounded`
+converges the segments the act left behind. Alongside them `Promoted`, `Retention`, `CommitPending`, and
+`CompactionReport.SegmentsConverged`. New ops 35–40; nothing needed the C ABI, since all of it fits the
+`[db id][JSON]` byte-`Call` shape.
+
+**`OP_ATTRIBUTE_STATS` is the one op that does not mirror its reply field-by-field**, and the exception
+is deliberate. Mirroring buys compile-time breakage when an upstream field moves, which is why every
+other `*Wire` struct does it; the report is ~40 fields across five nested types whose entire purpose is
+to be read as data by something that did not derive it, and upstream ships the `Serialize` derives for
+exactly that (`imbh-attrstats/serde`, which imbh's `serde` feature forwards — so enabling `attrstats`
+needed no second feature switch). What crosses is upstream's own JSON, wrapped with the promote and
+index verdicts computed by upstream's own `promote_verdict` / `index_scale`: a threshold copied to the
+Go side of an FFI boundary is a threshold that drifts. `TestAttributeStats` reads every field the Go
+mirror declares, so a rename upstream fails a test instead of decoding to a zero value.
+
+**One existing test changed its expected answer, and it was pinning a bug.**
+`TestCompactionAcrossAPromotedKeyChange/promote_a_key_between_seals` asserted that after promoting
+`tenant` between two seals, `CountLogs(tenant=acme)` returned **0** on the rows sealed before the
+promotion — and the comment justified it as answer-preserving, which was true of compaction and false of
+the answer. imbh 0.8.0 compiles a promoted key to `CASE WHEN "k" IS NOT NULL THEN "k" ELSE
+json_get_str(attributes, $k) END`, so the predicate reads the key out of the JSON blob on exactly those
+rows; the count is now 2. Every host that edited its promote list between runs had been losing history
+to a query that returned a smaller number rather than an error. The case now asserts 2 and says why.
+Compaction reinforces it from the other side: a merged segment derives the missing column from the
+retained JSON instead of null-filling it, so the fallback stops being permanent for rows it rewrites.
+
+**Gate.** `cargo build --release`, `cargo clippy --release -- -D warnings` clean, `cargo test`,
+`gofmt -l` clean, `go build`, `go vet`, `go test -tags sable_extern_lib -race -count=1 ./...` green (83
+root tests, ten more than before, including the three leak/UAF gates; 13 in `cmd/imbhgo-fetch`), the
+quickstart example, and `scripts/check-version.sh`. Docs swept in step: the five upstream-pin statements
+(`AGENTS.md`, `ARCHITECTURE.md` ×2, `OVERVIEW.md`, `PLAN.md`), `ARCHITECTURE.md`'s op table (rows 35–40)
+and source map (`attrstats.go`), the README's coverage matrix and test count, and `internal/release`
+bumped to `v0.8.0` via `scripts/bump-version.sh`.

@@ -1789,12 +1789,13 @@ dependencies = [
 
 [[package]]
 name = "imbh"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee91dc82bea68de7637289c05582cd3e029dfea32a26a95f99150947522e351a"
+checksum = "3045faddc2305c54623f18265001578517c847d2ff9330e6d5b94fb0de714d26"
 dependencies = [
  "arrow",
  "datafusion",
+ "imbh-attrstats",
  "imbh-core",
  "imbh-index",
  "imbh-otlp",
@@ -1807,10 +1808,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "imbh-core"
-version = "0.7.0"
+name = "imbh-attrstats"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b97894c3bb9ab9238dbacf5b68dbeedc4d9584b882f2418dbb5fb82920a7b6f6"
+checksum = "7cdfdedf08764dda92af27b933297c8b9a3452651e124d036ccfe5e2f879df22"
+dependencies = [
+ "arrow",
+ "imbh-core",
+ "imbh-storage",
+ "parquet",
+ "serde",
+ "serde_json",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "imbh-core"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f897cc830a74645c71de240d65b3e0f088f34e1b83bd6091168645feccd1a7b2"
 dependencies = [
  "base64",
  "serde",
@@ -1820,9 +1836,9 @@ dependencies = [
 
 [[package]]
 name = "imbh-index"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97a53a050a3513dc2b2179e10915eff80e4b60728e230e000dc5f6746f2f3f4f"
+checksum = "044f34813e048a1ebbc0131d278cf4d5c2bec397bdf2881d15f60d339b021c02"
 dependencies = [
  "imbh-core",
  "tantivy",
@@ -1830,9 +1846,9 @@ dependencies = [
 
 [[package]]
 name = "imbh-lgtm"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc61c9ab590341e933d5ad74b13413c2bd2c893a97505a74fa4df2032b7ae208"
+checksum = "77a045d40e8b0d21a069b4b22b7fd7735091a5f7a9dd0bd5da7bafd442df0d5a"
 dependencies = [
  "imbh",
  "imbh-core",
@@ -1842,9 +1858,9 @@ dependencies = [
 
 [[package]]
 name = "imbh-otlp"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c28f4324f30d42256d7b907ca47b3d88cea9073f8966a37c7bbdfba26c09ef"
+checksum = "e4161359d627744af299f460ac860dfbe027dde065f4894574829b0b3fb8fe9d"
 dependencies = [
  "imbh-core",
  "opentelemetry-proto",
@@ -1853,9 +1869,9 @@ dependencies = [
 
 [[package]]
 name = "imbh-proto"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18671bd9899512819f6b30c27fad736f021cee1ff89e3da44a0a3c7ae7c43ed1"
+checksum = "88758fc4c9ffd7859a07e205a5871a3aa4506eac8009032a122ebc4d9294a052"
 dependencies = [
  "prost",
  "prost-build",
@@ -1864,9 +1880,9 @@ dependencies = [
 
 [[package]]
 name = "imbh-query"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38fa874cb81b0233993ff7457ecc08e63d483a9ff649dd827469d52568d4226c"
+checksum = "32302121b02f8dfab8c1637489da6554c1666a27530b6b62bea0a8c7b3a4a1af"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -1877,9 +1893,9 @@ dependencies = [
 
 [[package]]
 name = "imbh-storage"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "129f8b9545127d10c512834b3eecc959bd65ca33245657f87b0d5ca3ffdab1eb"
+checksum = "5131ec7dffa2fee86795430d1391bfc02d2ae0f994939d74c9a05ecc85b5949f"
 dependencies = [
  "arrow",
  "fs4",
@@ -1895,6 +1911,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "imbh",
+ "imbh-attrstats",
  "imbh-core",
  "imbh-lgtm",
  "sable",

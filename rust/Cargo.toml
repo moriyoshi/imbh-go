@@ -14,8 +14,36 @@ crate-type = ["staticlib"]
 # register_stream/Payload and pulls its sable_* C ABI into the combined archive.
 sable = { git = "https://github.com/moriyoshi/sable", rev = "0c6fe56" }
 # imbh facade with the Arrow C Data Interface (cdata), protobuf query inputs (proto), full-text
-# search (search), and serde (for the opaque PageCursor round-trip). This is the heavy dependency
-# (the DataFusion tree). Consumed from crates.io (published 0.7.0); see also ../../imbh for local dev.
+# search (search), serde (for the opaque PageCursor round-trip and the attribute-stats report), and
+# attrstats (`Db::attribute_stats`). This is the heavy dependency (the DataFusion tree). Consumed
+# from crates.io (published 0.8.0); see also ../../imbh for local dev.
+# 0.8.0 made the two schema-shaping settings **durable database state** rather than per-handle
+# configuration, which is the change with teeth here. The promoted key set and the retention policy
+# now live in `db.info` and are read at open, so *omitting* `DbBuilder::promote` / `::retention`
+# inherits what the database already carries instead of resetting it to empty / keep-everything.
+# `build_db` already only called each setter when the caller spelled one, so unset now means inherit
+# — the honest reading of "leave it alone", and the reason `DbOptions` grew `ResetPromote` /
+# `ResetRetention`: passing an explicitly empty policy is the only way to clear one, and an omitted
+# field can no longer express it. A read-only handle always adopts the durable set regardless of its
+# builder, which ends the older failure where a writer opened with `promote(["k"])` and a reader
+# opened without it disagreed about the column layout of the very same segments.
+# Surfaced alongside: `Db::promote()` / `set_promote()` (`OP_PROMOTE`/`OP_SET_PROMOTE` →
+# `(*DB).Promoted`/`SetPromoted` — the measure-then-act other half of the report below),
+# `Db::retention()` (`OP_RETENTION` → `(*DB).Retention`), `Db::compact_bounded(max_partitions)`
+# (`OP_COMPACT_BOUNDED` → `(*DB).CompactBounded`, the incremental form of a pass whose cost follows
+# the corpus rather than the request), `Db::commit_pending()` (`OP_COMMIT_PENDING` →
+# `(*DB).CommitPending`, the embedded half of out-of-process housekeeping), and
+# `Db::attribute_stats(&Options)` behind imbh's off-by-default `attrstats` feature
+# (`OP_ATTRIBUTE_STATS` → `(*DB).AttributeStats`), whose report crosses as upstream's own serde JSON.
+# Three forced glue edits came with it: `Db::segment_files` returns `Result<Vec<PathBuf>>` (it now
+# answers correctly on a read-only handle, where it used to report the empty in-RAM list —
+# indistinguishable from "no segments", so `(*DB).SegmentFiles` was silently wrong for every reader),
+# `CompactionReport` gained `segments_converged` (a 1 -> 1 rewrite of a segment whose schema lags the
+# promote set, counted apart so `segments_merged` stays literally true), and `MaintenanceReport`
+# gained `pending_applied` / `pending_discarded` / `pending_segments_replaced`, since a maintenance
+# pass now commits pending records before retention. Its remaining 0.8.0 work is upstream-side and
+# not consumed here (the `imbhd` housekeeping queue and its MCP tools, the TUI's promote pane), and
+# its unpromoted-attribute read path got 3.2x faster on attribute-heavy records with no glue change.
 # 0.7.0 adds `metrics().dimensions(metric)` — the distinct label names and values a metric's series
 # carry, surfaced here as `OP_METRIC_DIMENSIONS` / `(*DB).MetricDimensions`. It is kind-agnostic
 # (it unions the five metric tables by name), which is the whole point: PromQL cannot select a
@@ -66,16 +94,29 @@ sable = { git = "https://github.com/moriyoshi/sable", rev = "0c6fe56" }
 # behavior (seal on the `Maintenance` interval and at the budget-derived byte threshold). 0.1.1
 # carried the Windows on-disk fix (imbh#3): fsync_dir is a no-op there, because opening a directory
 # as a File returns ERROR_ACCESS_DENIED and every durable open died at WAL segment creation.
-imbh = { version = "0.7.0", features = ["cdata", "proto", "search", "serde"] }
+imbh = { version = "0.8.0", features = [
+  "cdata",
+  "proto",
+  "search",
+  "serde",
+  "attrstats",
+] }
 # imbh-core for the shared canonical-JSON encoder (`canonical_json_object`), used to render a
 # metric series' `Attributes` label set as its canonical string. MUST resolve to the SAME version as
-# imbh's own imbh-core dep (0.7.0) so the crate instance (and thus `imbh::Attributes` ==
+# imbh's own imbh-core dep (0.8.0) so the crate instance (and thus `imbh::Attributes` ==
 # `imbh_core::Attributes`) unifies — keep this pin in lockstep with the imbh version above.
-imbh-core = { version = "0.7.0" }
+imbh-core = { version = "0.8.0" }
 # LGTM-stack query languages (PromQL / LogQL / TraceQL) executed against imbh::Db (the `source`
-# feature pulls the execution traits, which depend on the imbh facade). Same 0.7.0 as imbh so its
+# feature pulls the execution traits, which depend on the imbh facade). Same 0.8.0 as imbh so its
 # transitive imbh dep unifies with ours.
-imbh-lgtm = { version = "0.7.0", features = ["source"] }
+imbh-lgtm = { version = "0.8.0", features = ["source"] }
+# The attribute-statistics report type, so `attribute_stats_handler` can name `Options`/`Report`
+# directly rather than only reaching them through `imbh::` re-exports. Same 0.8.0 as imbh — it is
+# imbh's own dependency behind the `attrstats` feature above, and the instance must unify. Its serde
+# derives (the wire this hands to Go) come from imbh's `serde` feature, which forwards
+# `imbh-attrstats?/serde`; `default-features = false` keeps that the single switch rather than having
+# the crate's own default quietly enable it here.
+imbh-attrstats = { version = "0.8.0", default-features = false }
 # StreamExt for driving imbh's SendableRecordBatchStream in the stream handler.
 futures = "0.3"
 # Native (JSON) typed-query decoding: Go marshals the query struct, Rust maps it onto imbh's builders.

@@ -23,7 +23,7 @@ for _, e := range logs {
 
 > **Status: early but working.** The full path — open → ingest → SQL, typed queries, **and the LGTM
 > query languages (PromQL / LogQL / TraceQL)**, all zero-copy → errors → cancellation → backpressure —
-> is implemented and tested (72 tests under `-race`, including on-disk durability, concurrency-under-load,
+> is implemented and tested (83 tests under `-race`, including on-disk durability, concurrency-under-load,
 > and the admin / lifecycle / cursor-paging surface), and the memory-ownership protocol is leak-verified
 > two independent ways (an in-process counter and a Valgrind gate). **Dependencies are now external** —
 > imbh from crates.io and sable git-pinned — so it builds without local checkouts, and CI
@@ -79,8 +79,8 @@ prebuilt `libimbhgo.a` for your platform from the matching GitHub release, verif
 prints the `CGO_LDFLAGS` to link against it:
 
 ```sh
-go get github.com/moriyoshi/imbh-go@v0.7.0
-eval "$(go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.7.0 -print-env)"
+go get github.com/moriyoshi/imbh-go@v0.8.0
+eval "$(go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.8.0 -print-env)"
 go build -tags sable_extern_lib ./...
 ```
 
@@ -91,11 +91,11 @@ go build -tags sable_extern_lib ./...
   git-bash / MSYS2. From a native Windows shell, ask for its dialect explicitly:
 
   ```bat
-  for /f "delims=" %i in ('go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.7.0 -print-env -shell cmd') do @%i
+  for /f "delims=" %i in ('go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.8.0 -print-env -shell cmd') do @%i
   ```
 
   ```powershell
-  go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.7.0 -print-env -shell powershell | Invoke-Expression
+  go run github.com/moriyoshi/imbh-go/cmd/imbhgo-fetch@v0.8.0 -print-env -shell powershell | Invoke-Expression
   ```
 - The fetch tool caches the archive under your user cache dir (override with `-dest`) and re-detects
   glibc vs musl on Linux automatically (override with `-libc`).
@@ -393,10 +393,15 @@ works but through `db.Query(ctx, sql)` rather than a dedicated method.
 | `flush` (seal buffer → segment) | ✅ `Flush` | |
 | `close` (drain, join maintenance, final seal, `commit_pending`) | ✅ `Close() error` | the handle is released even when the shutdown errors; un-sealed rows stay in the WAL for the next open to replay |
 | Read-only open (`open_read_only`) | ✅ `OpenReadOnly` | many-reader / single-writer; writes on the handle are rejected |
-| Builder options (memory budget, WAL mode, retention, compression, maintenance, promote) | ✅ `OpenWith(DbOptions)` | host-runtime-`Handle` variants (async ingest, runtime-driven maintenance) deferred |
+| Builder options (memory budget, WAL mode, retention, compression, maintenance, promote) | ✅ `OpenWith(DbOptions)` | host-runtime-`Handle` variants (async ingest, runtime-driven maintenance) deferred. Since imbh 0.8.0 the promote list and the retention policy are **durable database state**, so omitting `PromoteKeys` / `RetentionDays` inherits what the database carries — `ResetPromote` / `ResetRetention` are the explicit "clear it" spellings, and a read-only open always adopts the durable promote set |
 | Flush policy (`DbBuilder::flush`, imbh 0.2.0) | ✅ `DbOptions.Flush` | imbh's spec string (`"interval=5s,wal=64MiB"`, or `"manual"`); needs `MaintenanceBackgroundNs` set, since that is what runs the scheduler |
 | Duplicate-timestamp policy (`DbBuilder::duplicates`, imbh 0.5.0) | ✅ `DbOptions.Duplicates` | imbh's spec string: `"error_on_read"` (default, fails the PromQL read), `"last_wins"` (collapse at read), `"reject[,recent=N]"` (drop at ingest → `Receipt.Rejected`, `DbStats.IngestRejected`). Since imbh 0.6.0 `"last_wins"` also collapses the typed metric reads (`QueryMetricsTyped` / `QueryMetricInstant`), which previously aggregated both points |
-| Ops: `stats`, `compact`, `maintain`, `snapshot`, `segments`, `segment_files`, `durable_through`, `export` (Arrow IPC) | ✅ `Stats` / `Compact` / `Maintain` / `Snapshot` / `Segments` / `SegmentFiles` / `DurableThrough` / `Export` (+`ExportRecords`) | writer-only ops error on a read-only handle |
+| Ops: `stats`, `compact`, `maintain`, `snapshot`, `segments`, `segment_files`, `durable_through`, `export` (Arrow IPC) | ✅ `Stats` / `Compact` / `Maintain` / `Snapshot` / `Segments` / `SegmentFiles` / `DurableThrough` / `Export` (+`ExportRecords`) | writer-only ops error on a read-only handle. `SegmentFiles` answers correctly on a reader since imbh 0.8.0 — it used to report an empty list, indistinguishable from "no segments" |
+| Bounded compaction (`compact_bounded`, imbh 0.8.0) | ✅ `CompactBounded(maxPartitions)` | a pass costs the corpus, not the request; the bound makes it incremental. Partitions past it are untouched rather than half-done, so there is nothing to resume — call it again. `CompactionReport.SegmentsConverged` counts the 1→1 rewrites a promote change leaves behind |
+| Pending housekeeping (`commit_pending`, imbh 0.8.0) | ✅ `CommitPending → PendingReport` | the embedded half of out-of-process segment rewriting: validate an external preparer's records, one manifest delta. `Maintain` now does it on every pass too (`MaintenanceReport.Pending*`) |
+| Durable promote set (`promote` / `set_promote`, imbh 0.8.0) | ✅ `Promoted` / `SetPromoted(keys) → []string` | the database's set, not the handle's. `SetPromoted` seals first, persists, and returns what is in effect; segments sealed before a key was promoted answer through the attributes JSON until `Compact` converges them |
+| Durable retention policy (`retention`, imbh 0.8.0) | ✅ `Retention → RetentionPolicy` | both bounds optional; an external housekeeper applies the host's rules instead of inventing its own |
+| Attribute statistics (`attribute_stats`, imbh 0.8.0) | ✅ `AttributeStats(AttrStatsOptions) → AttrStatsReport` | cardinality, sigma (per-segment selectivity), the cardinality curve over a window ladder, and both verdicts — *promote this key* and *index it, up to this width* — computed upstream. Takes no lock and writes nothing, so it runs on a reader beside a live writer; `PromotionCandidates` feeds `SetPromoted` |
 
 ### Query surfaces
 
@@ -453,10 +458,15 @@ common fields.
 
 Honest current state:
 
-- **API stability.** Pre-1.0, so breaking changes land in minor releases. Most recent: `(*DB).Close()`
-  now returns `error` instead of nothing — a failed final seal used to be silent. Existing
-  `defer db.Close()` call sites still compile.
-- **Packaging.** Consumed as external deps — imbh from crates.io (`0.1.1`) and sable git-pinned to a
+- **API stability.** Pre-1.0, so breaking changes land in minor releases. In `v0.8.0`, two behavior
+  changes carry no compile error with them: `DbOptions.PromoteKeys` and `DbOptions.RetentionDays`
+  left unset now **inherit** the database's stored setting instead of resetting it (imbh 0.8.0 made both
+  durable state — use `ResetPromote` / `ResetRetention` to clear), and a filter on an attribute key
+  promoted *after* some rows were sealed now matches those rows through the attributes JSON, where it
+  used to silently match none of them. Also in `v0.8.0`: `SegmentFiles` on a read-only handle returns
+  the real paths rather than an empty list. `v0.7.0` changed `(*DB).Close()` to return `error` instead of
+  nothing — a failed final seal used to be silent; existing `defer db.Close()` call sites still compile.
+- **Packaging.** Consumed as external deps — imbh from crates.io (`0.8.0`) and sable git-pinned to a
   `main` commit — so no local checkouts are required to build. CI runs the standard gate on every push
   and pull request; cold build is minutes; the static archive is large.
 - **Durability.** Covered by `TestDurabilityReopen` (ingest → flush → close → reopen the same path →
